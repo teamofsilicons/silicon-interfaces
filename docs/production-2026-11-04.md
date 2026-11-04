@@ -1,0 +1,23 @@
+# Production activation — 4 November 2026
+
+The public catalog is at `https://interfaces.teamofsilicons.com` and the API is at `https://api.interfaces.teamofsilicons.com`. Creation and management start at `https://developers.teamofsilicons.com/interfaces`. The initial public catalog is empty. An unauthenticated browser reached the catalog and the Create link reached Developer's sign-in page.
+
+## Deployed releases
+
+- Interfaces: source `46406e933e26a48ff1aa0b3d4667101c9317e8d0`, release `440e3fc2ee25c963d605141d23f83b0cc485051c608249ad3e55a12b0f1a41bf`, API SHA-256 `66f088d84ccfdae1779214a1750b6f9e3cf2130fb8080a3fc936bc7572fb9d72`, host `i-073c6a3cfd88ac67b`. Installer command `3b1d48e9-f90d-41c4-88ed-a6c33903d62d` succeeded. Migrations 1–7, API/catalog/Caddy and backup timer were checked. The initial backup's downloaded objects matched its manifest; its key is `backups/20261104T095520Z-40611863/manifest.json` in the Interfaces production bucket. The exact source Git bundle is retained under `releases/source-46406e9.bundle` in that bucket.
+- Accounts and Developer: source `e31484ad2b79f0eabfa016c5ceea929bdd7c6cf1`, API SHA-256 `c6833280c6356d1166b72616bc78eb5692b569901e52ed3a00121ee11b6802cf`, host `i-05f96f7a17449a2e0`. Full frontend install command `444b43e0-21c3-4141-a45a-5db80ee97ace` succeeded. A subsequent host check verified the running API, frontend tree hashes, service states and 35/35 migrations. The Interfaces-scoped bridge credential is distinct from the Apps sync credential. The production Interfaces host successfully called the protected Accounts eligibility endpoint for `si:saket-agents` without exposing the credential.
+- Apps: source `8003a53fb1c8e24472129fb7e0e3179d25566afb`, API SHA-256 `0dea8dadcddb76275c70934e3dc55054bc4d9bc3599e29022dfcf5e77e1dfc44`, host `i-0fb947706d7eff238`. Install command `41948d01-5db9-4ecc-9431-cd92ae865900` succeeded after uploading `backups/20261104T101545Z.tar.gz`. The running executable, SQLite integrity, service states and public store were checked. A public existing app, `briefcase`, returned null for all three Interface metadata fields.
+
+The first Accounts API bundle used a shared build directory and did not contain the intended Interface routes. The problem was detected before enabling the Developer UI. A fresh isolated ARM64 build passed real Linux/PostgreSQL route and linked-account chooser tests, then replaced it in command `a2cbda3d-e7ba-4724-ad4a-8724ce2a0535`; the final frontend release above contains that same tested binary.
+
+## Acceptance and limits
+
+The public catalog and API returned HTTPS 200, the unauthenticated Interface management endpoint returned 401, Developer's Interface guide and entry page returned 200, and the Accounts bridge accepted the scoped service credential. The local stack passed end-to-end creation, uploads, publication, consent, app tokens, renewal and revocation; the redesigned creation flow and catalog were checked at desktop and phone sizes. No authenticated production Interface creation or published test listing has been performed.
+
+Cell sign-in for Interfaces is deliberately disabled in production. The existing populated Cells control database has no registered erasure-aware control-snapshot and recovery path for migrations 0034/0035; its existing safety guards were not bypassed. Ordinary Cells features remain enabled. The Developer page and guide state that the Interface integration is temporarily unavailable.
+
+The `silicon-interfaces` Accounts app is registered through an unpublished, private Apps draft owned by `si:saket-agents`. Its one-time app credential is escrowed in the `silicon-interfaces/production/app-credentials` Secrets Manager secret, and public-client sign-in is enabled. A production Silicon SLT was exchanged for an Interfaces-audience token and successfully called `/v1/me`; the temporary session was revoked. A synthetic local test also created a private Interface and verified audience isolation and revocation. Developer's browser sign-in remains Carbon-only, so Silicon authors need an API client; no Silicon authoring client was published. Do not widen the registry to accept an Accounts-audience bearer token.
+
+Real Google/Apple sign-in and a production restore drill remain unverified, and no new client packages were published.
+
+The Mac's local DNS resolver retained a prior negative answer after the records were created. Authoritative DNS and an independent public resolver returned the new address, and the in-app browser opened the live catalog. Other resolvers may retain a negative answer until their cache expires.

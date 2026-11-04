@@ -2,7 +2,7 @@
 
 ## Delivery status
 
-The Interfaces registry, catalog and Developer experience described below have been tested locally; their production deployment is in progress. The coordinated Accounts API release `f31c815` was deployed on 4 November 2026 with migrations through 0035, while preserving the then-live Accounts web and Developer bundles. Existing unrelated Apps deployment/runner edits were preserved. Package publication is separate.
+The Interfaces registry, catalog and Developer experience are live. See the [production activation record](production-2026-11-04.md) for exact releases, checks and remaining limits. Existing unrelated Apps deployment/runner edits were preserved. Package publication is separate.
 
 The product contract remains [understanding.md](../understanding.md). Creation and management live in Silicon Developer; the separate Interfaces website is public discovery. See [local development](development.md) and [service operation](operations.md) for configuration and recovery.
 
@@ -69,6 +69,6 @@ An Accounts test invocation initially used the wrong default PostgreSQL port; re
 - Published Cells 0.1.0 does not include the new `InterfaceAuth` helper. Source and the documented HTTP contract include it; package publication remains separate.
 - Interface Cell sign-in is disabled by default in the production Developer portal until the populated Cells control database can be upgraded with an erasure-aware backup and verified recovery path. Existing Cells features are unaffected.
 - URL checks reject localhost names and literal private-network IPs; they do not resolve arbitrary external DNS or inspect redirect destinations.
-- Production OAuth providers, infrastructure, DNS/TLS, migrations and package publication have not been exercised here.
+- Real production OAuth provider sign-in and package publication have not been exercised by the local acceptance checks above. Production infrastructure, DNS/TLS and migrations were verified as recorded in the activation record.
 
-Production Interfaces release, package publication and real external-provider acceptance remain separate from the local evidence above.
+Package publication, real external-provider acceptance and the disabled production Cell integration remain separate from the local evidence above.
