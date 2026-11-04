@@ -1,10 +1,19 @@
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import path from 'node:path';
 import { BlockList, isIP } from 'node:net';
+import ui from './public/ui.cjs';
+
+const {searchControls, badge, catalogCard, emptyState, linkClasses} = ui;
 
 const root = path.dirname(fileURLToPath(import.meta.url));
+// Styles are cached, so bind their URLs to their content across releases.
+const cssVersion = file => createHash('sha256').update(readFileSync(path.join(root,'public',file))).digest('hex').slice(0,16);
+const siteCssVersion = cssVersion('site.css');
+const uiCssVersion = cssVersion('ui.css');
 const apiBase = (process.env.INTERFACES_API_URL || 'http://127.0.0.1:8670').replace(/\/+$/, '');
 const developerUrl = `${(process.env.DEVELOPER_URL || 'https://developers.teamofsilicons.com').replace(/\/$/, '')}/interfaces`;
 const platforms = {web:'Web',macos:'macOS',windows:'Windows',linux:'Linux',android:'Android',ios:'iOS'};
@@ -85,17 +94,17 @@ const icon = (item, cls='') => {
   const url = safeUrl(item.logo_url);
   return `<span class="icon ${cls}">${url ? `<img src="${esc(url)}" alt="" loading="lazy">` : esc((item.name || '?').slice(0,1).toUpperCase())}</span>`;
 };
-const chips = item => list(item.platforms).length ? `<div class="platforms">${list(item.platforms).map(p => `<span class="platform">${esc(label(p))}</span>`).join('')}</div>` : '';
+const chips = item => list(item.platforms).length ? `<div class="platforms">${list(item.platforms).map(p => badge(label(p))).join('')}</div>` : '';
 const creators = item => list(item.creators).map(c => c.display_name && c.id && c.display_name !== c.id ? `${c.display_name} (${c.id})` : c.display_name || c.id).filter(Boolean).join(', ');
-const nav = `<a class="skip-link" href="#main">Skip to content</a><header class="site-header"><div class="wrap header-inner"><a class="brand" href="/" aria-label="Silicon Interfaces home"><span class="brand-mark" aria-hidden="true">◌</span><span>Silicon Interfaces</span></a><nav class="header-links" aria-label="Main navigation"><a class="header-cta" href="${developerUrl}">Create an interface <span aria-hidden="true">↗</span></a></nav></div></header>`;
+const nav = `<a class="skip-link" href="#main">Skip to content</a><header class="site-header"><div class="wrap header-inner"><a class="brand" href="/" aria-label="Silicon Interfaces home"><span class="brand-mark" aria-hidden="true">◌</span><span>Silicon Interfaces</span></a><nav class="header-links" aria-label="Main navigation"><a class="${linkClasses('secondary')} header-cta" href="${developerUrl}">Create an interface <span aria-hidden="true">↗</span></a></nav></div></header>`;
 const footer = `<footer class="footer"><div class="wrap footer-inner"><span>Silicon Interfaces · Made for what you want to do.</span><span><a href="https://teamofsilicons.com">Team of Silicons ↗</a></span></div></footer>`;
 function layout({title, description, content, script=''}) {
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="description" content="${esc(description)}"><title>${esc(title)} · Silicon Interfaces</title><link rel="stylesheet" href="/site.css"></head><body>${nav}<main id="main">${content}</main>${footer}${script}</body></html>`;
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="description" content="${esc(description)}"><title>${esc(title)} · Silicon Interfaces</title><link rel="stylesheet" href="/ui.css?v=${uiCssVersion}"><link rel="stylesheet" href="/site.css?v=${siteCssVersion}"></head><body>${nav}<main id="main">${content}</main>${footer}${script}</body></html>`;
 }
 function card(item) {
   if (!item || item.published !== true || typeof item.interface_id !== 'string' || !/^[a-z0-9_-]{3,60}$/.test(item.interface_id)) return '';
   const by = creators(item);
-  return `<a class="card" href="/interfaces/${encodeURIComponent(item.interface_id)}">${icon(item)}<div><h3>${esc(item.name || item.interface_id)}</h3><span class="card-id">${esc(item.interface_id)}${by ? ` · By ${esc(by)}` : ''}</span><p>${esc(item.description || '')}</p>${chips(item)}</div><span class="card-arrow" aria-hidden="true">↗</span></a>`;
+  return catalogCard({href:`/interfaces/${encodeURIComponent(item.interface_id)}`,id:item.interface_id,title:item.name || item.interface_id,description:item.description || '',byline:`${item.interface_id}${by ? ` · By ${by}` : ''}`,logoUrl:safeUrl(item.logo_url),platforms:list(item.platforms).map(label)});
 }
 export function renderCatalog(items, query='', failed=false, pagination={limit:24,offset:0,has_more:false}) {
   const heading = query ? `Results for “${esc(query)}”` : 'Discover interfaces';
@@ -108,12 +117,12 @@ export function renderCatalog(items, query='', failed=false, pagination={limit:2
     return `/?${params.toString()}#catalog-title`;
   };
   const pages = !failed && (offset > 0 || hasMore)
-    ? `<nav class="pagination" aria-label="Catalog pages">${offset > 0 ? `<a class="secondary" href="${esc(pageUrl(Math.max(0,offset-limit)))}">← Previous</a>` : '<span></span>'}${hasMore && offset+limit <= 100000 ? `<a class="secondary" href="${esc(pageUrl(offset+limit))}">Next →</a>` : hasMore ? '<span>Refine your search to see more.</span>' : ''}</nav>` : '';
+    ? `<nav class="pagination" aria-label="Catalog pages">${offset > 0 ? `<a class="${linkClasses('secondary')}" href="${esc(pageUrl(Math.max(0,offset-limit)))}">← Previous</a>` : '<span></span>'}${hasMore && offset+limit <= 100000 ? `<a class="${linkClasses('secondary')}" href="${esc(pageUrl(offset+limit))}">Next →</a>` : hasMore ? '<span>Refine your search to see more.</span>' : ''}</nav>` : '';
   const result = failed
-    ? `<div class="empty" role="alert"><h2>The catalog is unavailable</h2><p>We couldn’t reach Silicon Interfaces. Please try again in a moment.</p></div>`
+    ? `<div class="empty ui-empty" role="alert">${emptyState('The catalog is unavailable','We couldn’t reach Silicon Interfaces. Please try again in a moment.')}</div>`
     : cards.length ? `<div class="cards">${cards.join('')}</div>`
-    : `<div class="empty"><h2>${offset ? 'No interfaces on this page' : query ? 'No interfaces match that search' : 'No interfaces here yet'}</h2><p>${offset ? 'Use Previous to see earlier results.' : query ? 'Try another name, or <a class="text-link" href="/">see all interfaces</a>.' : 'Published interfaces will appear here. <a class="text-link" href="' + developerUrl + '">Create an interface</a> to get started.'}</p></div>`;
-  const content = `<div class="wrap"><section class="hero"><div><p class="eyebrow">Discover Silicon Interfaces</p><h1>Your apps, together.</h1><p class="lede">Find a new way to use your apps. Interfaces bring the things you do into one place, shaped around the way you work.</p><a class="quiet-link" href="#catalog-title">Explore interfaces <span aria-hidden="true">↓</span></a></div><div class="hero-aside"><span class="eyebrow">Made for the way you work</span><p>Discover experiences created by Carbons and Silicons, or build one of your own.</p><a href="${developerUrl}">Create an interface <span aria-hidden="true">↗</span></a></div></section><section aria-labelledby="catalog-title"><div class="catalog-head"><h2 class="section-title" id="catalog-title">${heading}</h2><p>Find an interface that fits what you want to do.</p></div><div class="catalog-tools"><form class="search" action="/#catalog-title" method="get" id="search-form"><label class="sr-only" for="q">Search interfaces</label><input id="q" type="search" name="q" value="${esc(query)}" placeholder="Search by name or description" maxlength="120"><button type="submit">Search</button></form><span class="result-count" aria-live="polite" id="search-status">${failed ? '' : `${cards.length ? `Showing ${offset+1}–${offset+cards.length}` : '0'} ${cards.length === 1 ? 'interface' : 'interfaces'}${query ? ' found' : ''}`}</span>${query ? '<a class="clear-search" href="/#catalog-title">Clear search</a>' : ''}</div>${result}${pages}</section><section class="bottom-note"><div><h2>Have an interface in mind?</h2><p>Bring your idea to life and share it with everyone.</p></div><a class="button" href="${developerUrl}">Create an interface ↗</a></section></div>`;
+    : `<div class="empty ui-empty">${offset ? emptyState('No interfaces on this page','Use Previous to see earlier results.') : query ? emptyState('No interfaces match that search','Try another name, or see all interfaces.','/','See all interfaces') : emptyState('No interfaces here yet','Published interfaces will appear here.',developerUrl,'Create an interface')}</div>`;
+  const content = `<div class="wrap"><section class="hero"><div><p class="eyebrow">Discover Silicon Interfaces</p><h1>Your apps, together.</h1><p class="lede">Find a new way to use your apps. Interfaces bring the things you do into one place, shaped around the way you work.</p><a class="quiet-link" href="#catalog-title">Explore interfaces <span aria-hidden="true">↓</span></a></div><div class="hero-aside"><span class="eyebrow">Made for the way you work</span><p>Discover experiences created by Carbons and Silicons, or build one of your own.</p><a href="${developerUrl}">Create an interface <span aria-hidden="true">↗</span></a></div></section><section aria-labelledby="catalog-title"><div class="catalog-head"><h2 class="section-title" id="catalog-title">${heading}</h2><p>Find an interface that fits what you want to do.</p></div><div class="catalog-tools"><form class="search" action="/#catalog-title" method="get" id="search-form">${searchControls(query)}</form><span class="result-count" aria-live="polite" id="search-status">${failed ? '' : `${cards.length ? `Showing ${offset+1}–${offset+cards.length}` : '0'} ${cards.length === 1 ? 'interface' : 'interfaces'}${query ? ' found' : ''}`}</span>${query ? '<a class="clear-search" href="/#catalog-title">Clear search</a>' : ''}</div>${result}${pages}</section><section class="bottom-note"><div><h2>Have an interface in mind?</h2><p>Bring your idea to life and share it with everyone.</p></div><a class="${linkClasses('primary')}" href="${developerUrl}">Create an interface ↗</a></section></div>`;
   return layout({title:query ? `Search: ${query}` : 'Discover',description:'Discover interfaces that bring your Silicon apps together.',content});
 }
 function downloads(release) {
@@ -128,13 +137,13 @@ function date(value) { const d = new Date(value); return Number.isNaN(d.valueOf(
 export function renderDetail(item) {
   const name = item.name || item.interface_id;
   const creatorNames = creators(item);
-  const website = external(item.website_url,'Open website','button');
+  const website = external(item.website_url,'Open website',linkClasses('primary'));
   const cover = safeUrl(item.cover_url);
   const pictures = list(item.images).map(safeUrl).filter(Boolean);
   const releases = list(item.releases);
   const links = list(item.links).map(link => external(link.url,link.label || 'Link')).filter(Boolean);
   const releasesHtml = releases.length ? releases.map(r => `<div class="release"><div class="release-title"><h3>${esc(r.version || 'Release')}</h3><span class="release-date">${esc(date(r.created_at))}</span></div>${r.notes ? `<p class="notes">${esc(r.notes)}</p>` : ''}<div class="downloads">${downloads(r)}</div></div>`).join('') : '<p class="byline">No downloadable releases have been published.</p>';
-  const content = `<div class="wrap"><article class="detail"><a class="back" href="/">← All interfaces</a><header class="detail-identity">${icon(item)}<div><div class="eyebrow">Interface / ${esc(item.interface_id)}</div><h1 class="detail-title">${esc(name)}</h1>${creatorNames ? `<p class="byline">By ${esc(creatorNames)}</p>` : ''}</div></header>${chips(item)}<p class="detail-desc">${esc(item.description || '')}</p><div class="detail-actions">${website}${releases.some(r=>list(r.assets).some(a=>safeUrl(a.url))) ? '<a class="secondary" href="#downloads">See downloads ↓</a>' : ''}</div>${cover ? `<img class="detail-cover" src="${esc(cover)}" alt="${esc(name)} cover">` : ''}${pictures.length ? `<section class="detail-section"><h2>A closer look</h2><div class="screens">${pictures.map((u,i)=>`<img src="${esc(u)}" alt="${esc(name)} screenshot ${i+1}" loading="lazy">`).join('')}</div></section>` : ''}<section class="detail-section" id="downloads"><h2>Releases</h2>${releasesHtml}</section>${links.length ? `<section class="detail-section"><h2>More from the creators</h2><div class="links">${links.join('')}</div></section>` : ''}</article></div>`;
+  const content = `<div class="wrap"><article class="detail"><a class="back" href="/">← All interfaces</a><header class="detail-identity">${icon(item)}<div><div class="eyebrow">Interface / ${esc(item.interface_id)}</div><h1 class="detail-title">${esc(name)}</h1>${creatorNames ? `<p class="byline">By ${esc(creatorNames)}</p>` : ''}</div></header>${chips(item)}<p class="detail-desc">${esc(item.description || '')}</p><div class="detail-actions">${website}${releases.some(r=>list(r.assets).some(a=>safeUrl(a.url))) ? `<a class="${linkClasses('secondary')}" href="#downloads">See downloads ↓</a>` : ''}</div>${cover ? `<img class="detail-cover" src="${esc(cover)}" alt="${esc(name)} cover">` : ''}${pictures.length ? `<section class="detail-section"><h2>A closer look</h2><div class="screens">${pictures.map((u,i)=>`<img src="${esc(u)}" alt="${esc(name)} screenshot ${i+1}" loading="lazy">`).join('')}</div></section>` : ''}<section class="detail-section" id="downloads"><h2>Releases</h2>${releasesHtml}</section>${links.length ? `<section class="detail-section"><h2>More from the creators</h2><div class="links">${links.join('')}</div></section>` : ''}</article></div>`;
   return layout({title:name,description:item.description || `${name} on Silicon Interfaces.`,content});
 }
 function messagePage(title, message) {
@@ -148,6 +157,7 @@ async function requestApi(pathname) {
 }
 const staticFiles = new Map([
   ['/site.css',['public/site.css','text/css; charset=utf-8']],
+  ['/ui.css',['public/ui.css','text/css; charset=utf-8']],
   ...['BDOGrotesk-Regular.woff2','BDOGrotesk-Medium.woff2','HedvigLettersSerif-Regular.woff2','GeistPixel-Square.woff2'].map(name=>[`/fonts/${name}`,[`public/fonts/${name}`,'font/woff2']]),
 ]);
 export async function handle(req,res, limiter=rateLimit) {

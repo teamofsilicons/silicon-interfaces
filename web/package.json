@@ -3,6 +3,22 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "engines": { "node": ">=20" },
-  "scripts": { "start": "node server.mjs", "check": "node --check server.mjs && node --test" }
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "check": "node --check server.mjs && node --test",
+    "build:ui": "node ui-src/build.mjs"
+  },
+  "dependencies": {
+    "@radix-ui/react-dialog": "1.2.0",
+    "lucide-react": "1.52.0",
+    "motion": "14.0.0",
+    "react": "19.2.8",
+    "react-dom": "19.2.8"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.12"
+  }
 }

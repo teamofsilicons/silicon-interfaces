@@ -30,6 +30,8 @@ test('public catalog fetches live API data and handles discovery failures', asyn
   await t.test('listing escapes publisher content and omits drafts and kind', async()=>{
     const response=await fetch(base);const body=await response.text();
     assert.equal(response.status,200);assert.match(body,/potato/);assert.match(body,/Alice/);assert.match(body,/&lt;script&gt;/);assert.doesNotMatch(body,/<script>alert\(1\)<\/script>/);assert.doesNotMatch(body,/trusted/);assert.doesNotMatch(body,/interfaces\/draft/);
+    const listing=body.match(/<a class="catalog-card" href="\/interfaces\/potato" aria-label="([^"]+)">([\s\S]*?)<\/a>/);
+    assert.ok(listing);assert.match(listing[1],/^Potato .*potato$/);assert.match(listing[2],/<article/);assert.doesNotMatch(listing[2],/<(?:a|button)\b/);
   });
   await t.test('search forwards the query and safely echoes it', async()=>{
     const q='"><script>foo</script>';const body=await (await fetch(`${base}/?q=${encodeURIComponent(q)}`)).text();
@@ -69,6 +71,7 @@ test('public catalog fetches live API data and handles discovery failures', asyn
       assert.equal((await fetch(url,{headers})).status,200);
       const denied=await fetch(url,{headers});assert.equal(denied.status,429);assert.equal(denied.headers.get('retry-after'),'10');
       assert.equal((await fetch(`${url}/site.css`,{headers})).status,200);
+      const uiCss=await fetch(`${url}/ui.css`,{headers});assert.equal(uiCss.status,200);assert.match(uiCss.headers.get('content-type'),/^text\/css/);
       assert.equal((await fetch(url,{headers:{'x-forwarded-for':'203.0.113.26'}})).status,200);
     } finally {limited.close();}
   });
@@ -81,6 +84,18 @@ test('public catalog fetches live API data and handles discovery failures', asyn
     apiMode='empty';let response=await fetch(base);assert.equal(response.status,200);assert.match(await response.text(),/No interfaces here yet/);
     apiMode='invalid';response=await fetch(base);assert.equal(response.status,503);assert.match(await response.text(),/catalog is unavailable/);
     apiMode='failure';response=await fetch(`${base}/interfaces/potato`);assert.equal(response.status,503);assert.match(await response.text(),/unavailable/);
+  });
+  await t.test('Silicon UI search and empty state render usable native controls', async()=>{
+    apiMode='empty';
+    const html=await (await fetch(`${base}/?q=missing`)).text();
+    assert.match(html,/<link rel="stylesheet" href="\/ui\.css\?v=[a-f0-9]{16}">/);
+    assert.match(html,/<link rel="stylesheet" href="\/site\.css\?v=[a-f0-9]{16}">/);
+    assert.match(html,/<label[^>]+for="q">Search interfaces<\/label>/);
+    assert.match(html,/<input[^>]+type="search"[^>]+name="q"[^>]+value="missing"/);
+    assert.match(html,/<button[^>]+type="submit"/);
+    assert.match(html,/No interfaces match that search/);
+    assert.match(html,/<a[^>]+href="\/">See all interfaces<\/a>/);
+    apiMode='ok';
   });
   await t.test('rejects unsafe URLs and serves local typeface assets', async()=>{
     assert.equal(safeUrl('javascript:alert(1)'),'');assert.equal(safeUrl('https://user:pass@example.test'),'');assert.equal(safeUrl('http://evil.test'),'');
