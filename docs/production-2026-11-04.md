@@ -12,6 +12,8 @@ The first Accounts API bundle used a shared build directory and did not contain 
 
 ## Acceptance and limits
 
+The public catalog was updated later on 4 November to render Silicon UI Card, Button, Input, Badge and EmptyState components. Interfaces source `31fe8aeb9cb7f5e544a7a7f3c7d8eb48289b68a2`, release `21c17687a493f17ed223920bdf95719c26049e6ed51af82d9d2a166ecc07bed4`, was installed by command `7b8a0341-f434-4a6d-a220-295e3327e217`; postcheck `12097592-760b-4b77-a0e1-c914f3e5c451` verified the full manifest, the unchanged API binary, services and migrations. The public catalog and search were checked in a browser. The exact source bundle is retained as `releases/source-31fe8ae.bundle` in the Interfaces production bucket. Components are rendered on the server; motion effects are not hydrated.
+
 The public catalog and API returned HTTPS 200, the unauthenticated Interface management endpoint returned 401, Developer's Interface guide and entry page returned 200, and the Accounts bridge accepted the scoped service credential. The local stack passed end-to-end creation, uploads, publication, consent, app tokens, renewal and revocation; the redesigned creation flow and catalog were checked at desktop and phone sizes. No authenticated production Interface creation or published test listing has been performed.
 
 Cell sign-in for Interfaces is deliberately disabled in production. The existing populated Cells control database has no registered erasure-aware control-snapshot and recovery path for migrations 0034/0035; its existing safety guards were not bypassed. Ordinary Cells features remain enabled. The Developer page and guide state that the Interface integration is temporarily unavailable.
