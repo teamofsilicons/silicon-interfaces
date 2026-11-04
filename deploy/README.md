@@ -1,0 +1,118 @@
+# Production release preparation
+
+This directory prepares a **dedicated** ARM64 Amazon Linux 2023 host for the
+registry and public catalog. It is not evidence that a release has been
+installed. Accounts, Apps, Cells and Developer releases must be coordinated;
+the Cells migration-capable updater is a separate release gate.
+
+## Before provisioning
+
+1. Verify the AWS account `234951665042`, profile `silicon-production`, region
+   `us-east-2`, the current infrastructure and an approved AL2023 ARM64 AMI.
+   Review `stack.json` and its change set. It creates an instance, encrypted
+   retained root volume, fixed IP, an SSM-only role and a private, versioned,
+   encrypted release/backup bucket. Review ongoing costs and alarms. Point no
+   DNS records at a candidate that is not ready to be installed.
+2. Create a dedicated runtime Secrets Manager secret accessible only to this
+   instance role. It contains `INTERFACES_DATABASE_URL` (a local PostgreSQL URL
+   for user `interfaces` and database `silicon_interfaces`; use a random
+   32-plus-character URL-safe password), `INTERFACES_SEAL_KEY` (a distinct,
+   durable 32-plus-character random value), and `ACCOUNTS_INTERNAL_TOKEN`. The
+   last value is the **Interfaces-scoped** bridge token configured as
+   `ACCOUNTS_INTERFACES_INTERNAL_TOKEN` on Accounts, never the broader Apps sync
+   token. Optionally set `INTERFACES_UPLOAD_QUOTA_BYTES`; the default is 10 GiB.
+   `INTERFACES_DEVELOPER_PROXY_IP` defaults to `3.138.98.112`, the currently
+   verified Accounts/Developer Elastic IP; verify or override it before release
+   and whenever Developer's egress IP changes.
+   Generate and transfer values privately, never in command arguments, logs or
+   checked-in files. Preserve the seal key and its secret version independently
+   of registry backups; replacing it prevents recovery of encrypted receipts.
+3. The installer requires a quota between 512 MiB and one third of the host's
+   filesystem capacity. The initial 100 GiB retained volume leaves space for
+   PostgreSQL, upload data, a full temporary backup, operating system and
+   headroom. Monitor both quota and actual free disk. All API replicas must
+   share the same persistent upload directory; this stack runs **one** replica.
+4. Test changes, freeze exact Interfaces and official Accounts source revisions,
+   compile the ARM64 API against the matching Accounts client with migration
+   files through 0007, and independently verify upstream Node 24.21.0 and Caddy
+   2.11.7 archive checksums. Keep a record of the source/build relationship:
+   `package.py` checks the supplied input checksums and records revision IDs,
+   but does not itself prove which source produced a binary.
+
+## Package, DNS and install
+
+```sh
+python3 deploy/package.py \
+  --api /reviewed/interfaces-api --api-sha256 API_SHA256 \
+  --node /reviewed/node-v24.21.0-linux-arm64.tar.xz --node-sha256 NODE_SHA256 \
+  --caddy /reviewed/caddy_2.11.7_linux_arm64.tar.gz --caddy-sha256 CADDY_SHA256 \
+  --interfaces-revision FULL_GIT_COMMIT --accounts-revision FULL_GIT_COMMIT \
+  --output .dev/production
+```
+
+The receipt reports a content-derived release ID and the archive SHA-256.
+Upload the immutable archive under the stack bucket's `releases/` prefix. Verify
+the exact uploaded object and SHA-256 before copying it to the host. Reusing a
+release ID with different files is prohibited.
+
+`deploy/dns.py --public-ip STACK_ELASTIC_IP --client-ip ALLOWLISTED_PUBLIC_IP`
+reads and snapshots the live Namecheap zone without changes. Review both A-record
+additions (`interfaces` and `api.interfaces`) and preserve every unrelated record
+and the mail mode. Add `--apply` only after the host/IP and zone snapshot are
+confirmed; the helper rereads immediately before writing and verifies afterward.
+Namecheap replaces the entire zone and has no compare-and-swap: do not run
+concurrent DNS writers, and inspect the actual zone after any uncertain result.
+
+After the two names resolve to that IP, use SSM to retrieve the archive on the
+host. Verify its independently retained SHA-256 **before** extracting its
+`install.py`. Execute that reviewed installer as root:
+
+```sh
+python3 install.py --archive /private/release.tar.gz --sha256 ARCHIVE_SHA256 \
+  --release-id RELEASE_ID --secret-arn RUNTIME_SECRET_ARN --bucket STACK_BUCKET \
+  --initialize-empty
+```
+
+`--initialize-empty` is only for the first, intentionally empty registry. The
+installer refuses to initialize a missing DB without it and refuses that flag
+when a DB already exists. On upgrade omit it. The installer validates the
+archive and secret structure, locks against simultaneous backups/installs,
+stops existing application writers before a pre-migration backup, starts the
+new API and catalog, requires successful migrations 1–7, takes an initial
+backup, then starts Caddy and the daily backup timer. The API, catalog and Caddy
+run as different unprivileged users. Caddy serves both public TLS names; app and
+database listeners remain private. It does not configure Accounts or the
+other services, create DNS records, publish packages, or verify a real-user
+sign-in. Check systemd readiness, public certificates, local and public health,
+catalog, authenticated Developer creation and signing in before calling the
+release live. Verify actual archive hashes and the running executable rather
+than relying on a health endpoint alone.
+
+## Backups and recovery
+
+The backup takes a PostgreSQL custom dump first, then copies immutable committed
+uploads into a tar file. The API does not delete or change committed files;
+cleanup removes only uncommitted orphans under the same upload lock. A SHA-256
+manifest is uploaded last; a prefix without it is incomplete. Backups run daily
+and use private local staging. Current objects expire after 30 days, noncurrent
+versions after one additional day, and incomplete multipart uploads after one
+day; S3 lifecycle deletion is asynchronous. Restore drills must download the
+manifest, dump and tar and compare every byte count/hash before use. Restore the
+same durable seal key separately. Stop writers, restore to a new PostgreSQL
+database and data directory, validate schema and referenced files, then perform
+an explicit controlled cutover. Never use an incomplete backup.
+
+Retaining a terminated instance's EBS root volume does **not** automatically
+attach it to a replacement instance. A stack replacement may also move its IP.
+Fence admission and deliberately reattach or restore the old registry and upload
+data before starting the replacement; do not pass `--initialize-empty` in a
+recovery. Retain the previous volume until the restored system is verified.
+
+The new API applies schema migrations at startup. If an upgrade fails after a
+migration, do not automatically start older code or restore only one of the DB,
+upload directory and seal key. Inspect the current release, schema, services
+and last complete backup; choose a reviewed forward fix or coordinated restore.
+The installer deliberately leaves a failed switch for inspection, and refuses
+to overwrite an already-staged release. An initial failure after database
+creation also requires inspection before retrying; do not erase the database
+merely to make initialization succeed.

@@ -1,0 +1,541 @@
+use super::*;
+use std::sync::atomic::{AtomicU16, Ordering};
+#[derive(Clone)]
+struct Upstream {
+    failure: Arc<AtomicU16>,
+    receipts: Arc<tokio::sync::Mutex<BTreeMap<String, Value>>>,
+}
+async fn sync(
+    State(mock): State<Upstream>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let key = headers["Idempotency-Key"].to_str().unwrap().to_owned();
+    let value=mock.receipts.lock().await.entry(key).or_insert_with(||json!({"interface_id":body["interface_id"],"revision":body["revision"],"kind":body["kind"],"interface_secret":"local-test-secret"})).clone();
+    let failure = mock.failure.swap(0, Ordering::SeqCst);
+    if failure != 0 {
+        return (StatusCode::from_u16(failure).unwrap(),Json(json!({"error":{"code":if failure==409{"idempotency_result_unavailable"}else{"dependency_unavailable"},"message":"Simulated lost result"}}))).into_response();
+    }
+    Json(value).into_response()
+}
+async fn setup(failure: u16) -> (App, Upstream, tokio::task::JoinHandle<()>, PgPool, String) {
+    let admin_url = std::env::var("INTERFACES_TEST_ADMIN_URL")
+        .expect("set INTERFACES_TEST_ADMIN_URL to isolated local PostgreSQL");
+    let admin = PgPool::connect(&admin_url).await.unwrap();
+    let name = format!("interfaces_test_{}", Uuid::new_v4().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let mut url = url::Url::parse(&admin_url).unwrap();
+    url.set_path(&name);
+    let db = PgPool::connect(url.as_str()).await.unwrap();
+    sqlx::migrate!("../../migrations").run(&db).await.unwrap();
+    let mock = Upstream {
+        failure: Arc::new(AtomicU16::new(failure)),
+        receipts: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let router = Router::new()
+        .route("/v1/internal/interfaces/sync", post(sync))
+        .with_state(mock.clone());
+    let task = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let config = Config {
+        allow_local_urls: true,
+        accounts_url: origin.clone(),
+        internal_token: "test-only".into(),
+        public_url: "http://localhost".into(),
+        data_dir: std::env::temp_dir(),
+        upload_quota_bytes: 1024 * 1024 * 1024,
+        upload_concurrency: 4,
+        upload_timeout: std::time::Duration::from_secs(60),
+    };
+    let app = App {
+        db,
+        accounts: AccountsClient::new(&origin).unwrap(),
+        http: reqwest::Client::new(),
+        config: Arc::new(config),
+        cipher: Arc::new(Aes256Gcm::new(&[7u8; 32].into())),
+    };
+    (app, mock, task, admin, name)
+}
+fn actor_fixture() -> Account {
+    Account {
+        uuid: Uuid::new_v4().to_string(),
+        id: "c:fixture".into(),
+        display_name: "Fixture".into(),
+        pfp_url: None,
+    }
+}
+fn proposed(a: &Account) -> Interface {
+    serde_json::from_value(json!({"interface_id":"recovery-fixture","name":"Recovery fixture","app_ids":["dm"],"creators":[a],"revision":1})).unwrap()
+}
+fn headers() -> HeaderMap {
+    let mut h = HeaderMap::new();
+    h.insert("Idempotency-Key", "test-request".parse().unwrap());
+    h
+}
+async fn cleanup(app: App, task: tokio::task::JoinHandle<()>, admin: PgPool, name: String) {
+    task.abort();
+    app.db.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE {name}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    admin.close().await;
+}
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; run with INTERFACES_TEST_ADMIN_URL and --ignored"]
+async fn lost_upstream_result_recovers_exact_secret_without_duplicate_effect() {
+    let (app, mock, task, admin, name) = setup(503).await;
+    let a = actor_fixture();
+    let h = headers();
+    let i = proposed(&a);
+    let body = json!({"name":"Recovery fixture"});
+    let first = registry::mutate(
+        &app,
+        &a,
+        &h,
+        &i.interface_id,
+        "create",
+        &body,
+        i.clone(),
+        true,
+        false,
+    )
+    .await;
+    assert_eq!(first.unwrap_err().status, StatusCode::SERVICE_UNAVAILABLE);
+    let pending: bool = sqlx::query_scalar("SELECT pending_operation IS NOT NULL FROM interfaces")
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    assert!(pending);
+    let result = registry::mutate(
+        &app,
+        &a,
+        &h,
+        &i.interface_id,
+        "create",
+        &body,
+        i.clone(),
+        true,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["interface_secret"], "local-test-secret");
+    let replay = registry::mutate(
+        &app,
+        &a,
+        &h,
+        &i.interface_id,
+        "create",
+        &body,
+        i.clone(),
+        true,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result, replay);
+    assert_eq!(mock.receipts.lock().await.len(), 1);
+    let events: i64 = sqlx::query_scalar("SELECT count(*) FROM events")
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    assert_eq!(events, 1);
+    let conflict = registry::mutate(
+        &app,
+        &a,
+        &h,
+        &i.interface_id,
+        "create",
+        &json!({"name":"Different"}),
+        i.clone(),
+        true,
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(conflict.status, StatusCode::CONFLICT);
+    cleanup(app, task, admin, name).await;
+}
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; run with INTERFACES_TEST_ADMIN_URL and --ignored"]
+async fn uncertain_secret_receipt_does_not_delete_registry_reservation() {
+    let (app, _, task, admin, name) = setup(409).await;
+    let a = actor_fixture();
+    let i = proposed(&a);
+    let h = headers();
+    let b = json!({});
+    let e = registry::mutate(
+        &app,
+        &a,
+        &h,
+        &i.interface_id,
+        "create",
+        &b,
+        i.clone(),
+        true,
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code, "idempotency_result_unavailable");
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM interfaces WHERE pending_operation IS NOT NULL")
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+    assert_eq!(count, 1);
+    registry::mutate(
+        &app,
+        &a,
+        &h,
+        &i.interface_id,
+        "create",
+        &b,
+        i.clone(),
+        true,
+        false,
+    )
+    .await
+    .unwrap();
+    cleanup(app, task, admin, name).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; run with INTERFACES_TEST_ADMIN_URL and --ignored"]
+async fn resume_replays_secret_after_pending_pointer_clears_and_later_updates() {
+    let (app, mock, task, admin, name) = setup(503).await;
+    let a = actor_fixture();
+    let i = proposed(&a);
+    let original = registry::mutate(
+        &app,
+        &a,
+        &headers(),
+        &i.interface_id,
+        "create",
+        &json!({}),
+        i.clone(),
+        true,
+        false,
+    )
+    .await;
+    assert_eq!(
+        original.unwrap_err().status,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let co_creator = actor_fixture();
+    let mut shared = i.clone();
+    shared.creators.push(co_creator.clone());
+    sqlx::query("UPDATE interfaces SET state=$1")
+        .bind(serde_json::to_value(shared).unwrap())
+        .execute(&app.db)
+        .await
+        .unwrap();
+    let forbidden = registry::resume_operation(&app, &co_creator, &i.interface_id, "other-resume")
+        .await
+        .unwrap_err();
+    assert_eq!(forbidden.status, StatusCode::FORBIDDEN);
+    let saved = registry::resume_operation(&app, &a, &i.interface_id, "resume-key")
+        .await
+        .unwrap();
+    assert_eq!(saved["interface_secret"], "local-test-secret");
+    // The client lost the successful response; the pending pointer is already gone.
+    let replay = registry::resume_operation(&app, &a, &i.interface_id, "resume-key")
+        .await
+        .unwrap();
+    assert_eq!(saved, replay);
+    assert_eq!(mock.receipts.lock().await.len(), 1);
+    let mut changed = i.clone();
+    changed.revision += 1;
+    changed.name = "A later edit".into();
+    let mut update_headers = headers();
+    update_headers.insert("Idempotency-Key", "later-save".parse().unwrap());
+    registry::mutate(
+        &app,
+        &a,
+        &update_headers,
+        &i.interface_id,
+        "update",
+        &json!({"name":"A later edit"}),
+        changed,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        saved,
+        registry::resume_operation(&app, &a, &i.interface_id, "resume-key")
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        load(&app, &i.interface_id).await.unwrap().name,
+        "A later edit"
+    );
+    let events: i64 = sqlx::query_scalar("SELECT count(*) FROM events")
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    assert_eq!(events, 2);
+    // Serialize a cached secret replay with a creator departure. The replay must
+    // wait for the current ownership decision, rather than read the old MVCC row.
+    let mut departing = load(&app, &i.interface_id).await.unwrap();
+    departing.creators = vec![co_creator];
+    let mut departure = app.db.begin().await.unwrap();
+    sqlx::query("UPDATE interfaces SET state=$1 WHERE interface_id=$2")
+        .bind(serde_json::to_value(departing).unwrap())
+        .bind(&i.interface_id)
+        .execute(&mut *departure)
+        .await
+        .unwrap();
+    let replay_app = app.clone();
+    let replay_actor = a.clone();
+    let replay_id = i.interface_id.clone();
+    let mut concurrent = tokio::spawn(async move {
+        registry::resume_operation(&replay_app, &replay_actor, &replay_id, "resume-key").await
+    });
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), &mut concurrent)
+            .await
+            .is_err()
+    );
+    departure.commit().await.unwrap();
+    assert_eq!(
+        concurrent.await.unwrap().unwrap_err().status,
+        StatusCode::FORBIDDEN
+    );
+    cleanup(app, task, admin, name).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; run with INTERFACES_TEST_ADMIN_URL and --ignored"]
+async fn upload_quota_and_slots_are_enforced_across_concurrent_requests() {
+    let (mut app, _, task, admin, name) = setup(0).await;
+    let config = Arc::get_mut(&mut app.config).unwrap();
+    config.upload_quota_bytes = 100;
+    config.upload_concurrency = 4;
+    let (one, two) = tokio::join!(
+        uploads::reserve(&app, Uuid::new_v4(), 70),
+        uploads::reserve(&app, Uuid::new_v4(), 70),
+    );
+    assert_eq!([one.is_ok(), two.is_ok()].iter().filter(|&&v| v).count(), 1);
+    assert_eq!(
+        one.err().or_else(|| two.err()).unwrap().status,
+        StatusCode::INSUFFICIENT_STORAGE
+    );
+    sqlx::query("DELETE FROM upload_reservations")
+        .execute(&app.db)
+        .await
+        .unwrap();
+    Arc::get_mut(&mut app.config).unwrap().upload_concurrency = 1;
+    let first = uploads::reserve(&app, Uuid::new_v4(), 20).await.unwrap();
+    assert_eq!(
+        uploads::reserve(&app, Uuid::new_v4(), 20)
+            .await
+            .unwrap_err()
+            .status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    sqlx::query("UPDATE upload_reservations SET active=false WHERE id=$1")
+        .bind(first)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    // Finished/failed streams no longer hold a concurrency slot, but their
+    // bytes remain counted until their staged data has been cleaned up.
+    assert!(uploads::reserve(&app, Uuid::new_v4(), 80).await.is_ok());
+    cleanup(app, task, admin, name).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; run with INTERFACES_TEST_ADMIN_URL and --ignored"]
+async fn upload_cleanup_preserves_committed_and_live_files() {
+    let (mut app, _, task, admin, name) = setup(0).await;
+    let dir = std::env::temp_dir().join(format!("interfaces-upload-test-{}", Uuid::new_v4()));
+    tokio::fs::create_dir(&dir).await.unwrap();
+    Arc::get_mut(&mut app.config).unwrap().data_dir = dir.clone();
+    let creator = actor_fixture();
+    let interface = proposed(&creator);
+    sqlx::query("INSERT INTO interfaces(interface_id,state,revision) VALUES($1,$2,1)")
+        .bind(&interface.interface_id)
+        .bind(serde_json::to_value(&interface).unwrap())
+        .execute(&app.db)
+        .await
+        .unwrap();
+    let committed = Uuid::new_v4();
+    tokio::fs::write(dir.join(committed.to_string()), b"committed")
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO uploads(id,interface_id,filename,content_type,category,size,sha256,path) VALUES($1,$2,'file','application/octet-stream','release',9,'hash',$3)")
+        .bind(committed).bind(&interface.interface_id).bind(dir.join(committed.to_string()).to_string_lossy().as_ref()).execute(&app.db).await.unwrap();
+    let old = uploads::reserve(&app, committed, 20).await.unwrap();
+    tokio::fs::write(dir.join(format!("{old}.part")), b"stale")
+        .await
+        .unwrap();
+    let orphan = Uuid::new_v4();
+    let orphan_reservation = uploads::reserve(&app, orphan, 20).await.unwrap();
+    tokio::fs::write(dir.join(orphan.to_string()), b"orphan")
+        .await
+        .unwrap();
+    tokio::fs::write(dir.join(format!("{orphan_reservation}.part")), b"stale")
+        .await
+        .unwrap();
+    let live_id = Uuid::new_v4();
+    let expired = uploads::reserve(&app, live_id, 20).await.unwrap();
+    let active = uploads::reserve(&app, live_id, 20).await.unwrap();
+    tokio::fs::write(dir.join(live_id.to_string()), b"live")
+        .await
+        .unwrap();
+    tokio::fs::write(dir.join(format!("{active}.part")), b"active")
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE upload_reservations SET expires_at=now()-interval '1 second' WHERE id=ANY($1)",
+    )
+    .bind(vec![old, orphan_reservation, expired])
+    .execute(&app.db)
+    .await
+    .unwrap();
+    uploads::sweep_expired(&app).await.unwrap();
+    assert_eq!(
+        tokio::fs::read(dir.join(committed.to_string()))
+            .await
+            .unwrap(),
+        b"committed"
+    );
+    assert!(!dir.join(orphan.to_string()).exists());
+    assert!(!dir.join(format!("{old}.part")).exists());
+    assert!(!dir.join(format!("{orphan_reservation}.part")).exists());
+    assert_eq!(
+        tokio::fs::read(dir.join(live_id.to_string()))
+            .await
+            .unwrap(),
+        b"live"
+    );
+    assert_eq!(
+        tokio::fs::read(dir.join(format!("{active}.part")))
+            .await
+            .unwrap(),
+        b"active"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM upload_reservations")
+            .fetch_one(&app.db)
+            .await
+            .unwrap(),
+        1
+    );
+    tokio::fs::remove_dir_all(&dir).await.unwrap();
+    cleanup(app, task, admin, name).await;
+}
+
+#[tokio::test]
+async fn upload_stream_enforces_reserved_bytes_and_deadline() {
+    let path = std::env::temp_dir().join(format!("interfaces-stream-test-{}", Uuid::new_v4()));
+    let too_large = uploads::write_file(&path, axum::body::Body::from("12345"), 4)
+        .await
+        .unwrap_err();
+    assert_eq!(too_large.status, StatusCode::PAYLOAD_TOO_LARGE);
+    tokio::fs::remove_file(&path).await.unwrap();
+    let stalled = axum::body::Body::from_stream(futures_util::stream::pending::<
+        std::result::Result<Vec<u8>, std::io::Error>,
+    >());
+    let timed = uploads::before_deadline(
+        std::time::Duration::from_millis(25),
+        uploads::write_file(&path, stalled, 4),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(timed.status, StatusCode::REQUEST_TIMEOUT);
+    let _ = tokio::fs::remove_file(&path).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; run with INTERFACES_TEST_ADMIN_URL and --ignored"]
+async fn public_catalog_filters_drafts_and_paginates_literal_search() {
+    let (app, _, task, admin, name) = setup(0).await;
+    let creator = actor_fixture();
+    for n in 0..55 {
+        let mut item = proposed(&creator);
+        item.interface_id = format!("catalog-{n:02}");
+        item.name = if n == 2 {
+            "Has 100% focus".into()
+        } else {
+            format!("Catalog {n:02}")
+        };
+        item.description = if n == 3 {
+            "A Needle in the description".into()
+        } else {
+            "Published fixture".into()
+        };
+        item.published = n != 0;
+        sqlx::query(
+            "INSERT INTO interfaces(interface_id,state,revision,updated_at) VALUES($1,$2,1,now())",
+        )
+        .bind(&item.interface_id)
+        .bind(serde_json::to_value(&item).unwrap())
+        .execute(&app.db)
+        .await
+        .unwrap();
+    }
+    let result = |query: BTreeMap<String, String>| {
+        registry::list(State(app.clone()), HeaderMap::new(), Query(query))
+    };
+    let Json(first) = result(BTreeMap::new()).await.unwrap();
+    assert_eq!(first["interfaces"].as_array().unwrap().len(), 50);
+    assert_eq!(first["pagination"]["has_more"], true);
+    assert!(
+        !first["interfaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["interface_id"] == "catalog-00")
+    );
+    let Json(second) = result(BTreeMap::from([
+        ("limit".into(), "50".into()),
+        ("offset".into(), "50".into()),
+    ]))
+    .await
+    .unwrap();
+    assert_eq!(second["interfaces"].as_array().unwrap().len(), 4);
+    assert_eq!(second["pagination"]["has_more"], false);
+    assert!(!second["interfaces"].as_array().unwrap().iter().any(|x| {
+        first["interfaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|y| x["interface_id"] == y["interface_id"])
+    }));
+    let Json(search) = result(BTreeMap::from([("q".into(), "NEEDLE".into())]))
+        .await
+        .unwrap();
+    assert_eq!(search["interfaces"].as_array().unwrap().len(), 1);
+    assert_eq!(search["interfaces"][0]["interface_id"], "catalog-03");
+    let Json(literal) = result(BTreeMap::from([("q".into(), "%".into())]))
+        .await
+        .unwrap();
+    assert_eq!(literal["interfaces"].as_array().unwrap().len(), 1);
+    assert_eq!(literal["interfaces"][0]["interface_id"], "catalog-02");
+    assert_eq!(
+        result(BTreeMap::from([("limit".into(), "101".into())]))
+            .await
+            .unwrap_err()
+            .status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        result(BTreeMap::from([("offset".into(), "100001".into())]))
+            .await
+            .unwrap_err()
+            .status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    cleanup(app, task, admin, name).await;
+}

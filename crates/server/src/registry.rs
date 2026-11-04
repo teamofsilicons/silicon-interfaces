@@ -1,0 +1,757 @@
+use super::*;
+pub fn routes() -> Router<App> {
+    Router::new()
+        .route("/v1/me", get(me))
+        .route("/v1/interfaces", get(list).post(create))
+        .route("/v1/interfaces/availability/{id}", get(available))
+        .route("/v1/interfaces/{id}", get(show).patch(update))
+        .route("/v1/interfaces/{id}/readiness", get(readiness))
+        .route("/v1/interfaces/{id}/publish", post(publish))
+        .route("/v1/interfaces/{id}/unpublish", post(unpublish))
+        .route("/v1/interfaces/{id}/rotate-secret", post(rotate))
+        .route("/v1/interfaces/{id}/history", get(history))
+        .route(
+            "/v1/interfaces/{id}/requests",
+            get(requests).post(request_status),
+        )
+        .route("/v1/interfaces/{id}/releases", post(release))
+        .route("/v1/interfaces/{id}/cells-link", post(cells_link))
+        .route("/v1/interfaces/{id}/resume", post(resume))
+}
+async fn me(State(app): State<App>, headers: HeaderMap) -> Result<Json<Value>> {
+    let a = actor(&app, &headers).await?;
+    let eligibility = internal(
+        &app,
+        reqwest::Method::GET,
+        &format!("/eligibility/{}", a.uuid),
+        None,
+        None,
+    )
+    .await?;
+    let rows=sqlx::query("SELECT inv.id,inv.interface_id,i.state->>'name' AS interface_name,inv.inviter_uuid,inv.target_uuid,inv.status,inv.created_at::text FROM invitations inv JOIN interfaces i USING(interface_id) WHERE inv.target_uuid=$1 AND inv.status='pending' ORDER BY inv.created_at DESC").bind(&a.uuid).fetch_all(&app.db).await?;
+    let invites=rows.iter().map(|r|json!({"id":r.get::<Uuid,_>("id"),"interface_id":r.get::<String,_>("interface_id"),"interface_name":r.get::<String,_>("interface_name"),"inviter_uuid":r.get::<String,_>("inviter_uuid"),"target_uuid":r.get::<String,_>("target_uuid"),"status":r.get::<String,_>("status"),"created_at":r.get::<String,_>("created_at")})).collect::<Vec<_>>();
+    Ok(Json(
+        json!({"account":a,"eligibility":eligibility,"invites":invites}),
+    ))
+}
+pub(crate) async fn list(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(q): Query<BTreeMap<String, String>>,
+) -> Result<Json<Value>> {
+    let mine = q.get("mine").is_some_and(|v| v == "true");
+    if mine {
+        let a = actor(&app, &headers).await?;
+        let rows: Vec<Value> = sqlx::query_scalar(
+            "SELECT state FROM interfaces ORDER BY updated_at DESC, interface_id",
+        )
+        .fetch_all(&app.db)
+        .await?;
+        let mut interfaces = Vec::new();
+        for state in rows {
+            let i: Interface = serde_json::from_value(state)?;
+            if i.is_creator(&a.uuid) {
+                interfaces.push(management_view(&app, &i, &a).await?);
+            }
+        }
+        return Ok(Json(json!({"interfaces":interfaces})));
+    }
+    let limit = parse_page(&q, "limit", 50, 1, 100)?;
+    let offset = parse_page(&q, "offset", 0, 0, 100_000)?;
+    let search = q.get("q").map(|q| q.to_lowercase()).unwrap_or_default();
+    // strpos treats % and _ as literal characters, as the former substring
+    // implementation did. Limit+1 lets clients know there is another page
+    // without an unbounded count query or exposing any draft state.
+    let rows: Vec<Value> = sqlx::query_scalar("SELECT state FROM interfaces WHERE state->>'published'='true' AND strpos(lower(concat_ws(' ', interface_id, state->>'name', state->>'description')), $1) > 0 ORDER BY updated_at DESC, interface_id ASC LIMIT $2 OFFSET $3")
+        .bind(search).bind(limit + 1).bind(offset).fetch_all(&app.db).await?;
+    let has_more = rows.len() > limit as usize;
+    let mut interfaces = Vec::with_capacity(rows.len().min(limit as usize));
+    for state in rows.into_iter().take(limit as usize) {
+        let i: Interface = serde_json::from_value(state)?;
+        interfaces.push(i.public_view_filtered(app.config.allow_local_urls));
+    }
+    Ok(Json(
+        json!({"interfaces":interfaces,"pagination":{"limit":limit,"offset":offset,"has_more":has_more}}),
+    ))
+}
+
+fn parse_page(
+    q: &BTreeMap<String, String>,
+    key: &str,
+    default: i64,
+    min: i64,
+    max: i64,
+) -> Result<i64> {
+    match q.get(key) {
+        None => Ok(default),
+        Some(value) => value
+            .parse::<i64>()
+            .ok()
+            .filter(|v| (min..=max).contains(v))
+            .ok_or_else(|| Error::invalid(format!("{key} must be between {min} and {max}."))),
+    }
+}
+async fn available(State(app): State<App>, Path(id): Path<String>) -> Result<Json<Value>> {
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM interfaces WHERE interface_id=$1)")
+            .bind(&id)
+            .fetch_one(&app.db)
+            .await?;
+    Ok(Json(json!({"available":valid_id(&id)&&!exists})))
+}
+async fn show(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>> {
+    let i = load(&app, &id).await?;
+    if bearer(&headers).is_some() {
+        let a = actor(&app, &headers).await?;
+        if i.is_creator(&a.uuid) {
+            return Ok(Json(
+                json!({"interface":management_view(&app,&i,&a).await?}),
+            ));
+        }
+    }
+    if !i.published {
+        return Err(Error::missing());
+    }
+    Ok(Json(
+        json!({"interface":i.public_view_filtered(app.config.allow_local_urls)}),
+    ))
+}
+async fn create(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>> {
+    let a = actor(&app, &headers).await?;
+    let mut input = body.clone();
+    let object = input
+        .as_object_mut()
+        .ok_or_else(|| Error::invalid("Expected an interface object."))?;
+    for k in object.keys() {
+        if !["interface_id", "name", "logo_url", "kind", "app_ids"].contains(&k.as_str()) {
+            return Err(Error::invalid(format!("{k} is not a creation field.")));
+        }
+    }
+    object.insert("creators".into(), json!([a.clone()]));
+    object.insert("revision".into(), json!(1));
+    let i: Interface = serde_json::from_value(input)?;
+    i.validate().map_err(Error::invalid)?;
+    i.validate_public_urls(app.config.allow_local_urls)
+        .map_err(Error::invalid)?;
+    let id = i.interface_id.clone();
+    Ok(Json(
+        mutate(&app, &a, &headers, &id, "create", &body, i, true, false).await?,
+    ))
+}
+async fn update(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>> {
+    let a = actor(&app, &headers).await?;
+    let old = owned(&app, &id, &a).await?;
+    if let Some(v) = replay(&app, &a, &headers, &id, "update", &body).await? {
+        return Ok(Json(v));
+    }
+    check_revision(&old, &body)?;
+    let mut v = serde_json::to_value(&old)?;
+    for (k, value) in body
+        .as_object()
+        .ok_or_else(|| Error::invalid("Expected settings."))?
+    {
+        if k == "revision" {
+            continue;
+        }
+        if ![
+            "name",
+            "logo_url",
+            "kind",
+            "app_ids",
+            "app_descriptions",
+            "redirect_uris",
+            "allowed_origins",
+            "branding",
+            "signin_config",
+            "description",
+            "website_url",
+            "cover_url",
+            "images",
+            "platforms",
+            "links",
+        ]
+        .contains(&k.as_str())
+        {
+            return Err(Error::invalid(format!(
+                "{k} cannot be changed in settings."
+            )));
+        }
+        v[k] = value.clone();
+    }
+    let mut i: Interface = serde_json::from_value(v)?;
+    i.revision += 1;
+    i.validate().map_err(Error::invalid)?;
+    i.validate_public_urls(app.config.allow_local_urls)
+        .map_err(Error::invalid)?;
+    if i.published && !i.readiness().is_empty() {
+        return Err(Error::invalid(i.readiness().join(" ")));
+    }
+    Ok(Json(
+        mutate(&app, &a, &headers, &id, "update", &body, i, false, false).await?,
+    ))
+}
+pub fn check_revision(i: &Interface, b: &Value) -> Result<()> {
+    if b["revision"].as_i64() != Some(i.revision) {
+        return Err(Error::conflict(
+            "This interface changed. Reload it before saving your changes.",
+        ));
+    }
+    Ok(())
+}
+async fn readiness(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>> {
+    let a = actor(&app, &headers).await?;
+    let i = owned(&app, &id, &a).await?;
+    let missing = i.readiness();
+    Ok(Json(json!({"ready":missing.is_empty(),"missing":missing})))
+}
+async fn publish(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(b): Json<Value>,
+) -> Result<Json<Value>> {
+    set_published(app, id, headers, b, true).await
+}
+async fn unpublish(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(b): Json<Value>,
+) -> Result<Json<Value>> {
+    set_published(app, id, headers, b, false).await
+}
+async fn set_published(
+    app: App,
+    id: String,
+    headers: HeaderMap,
+    b: Value,
+    published: bool,
+) -> Result<Json<Value>> {
+    let a = actor(&app, &headers).await?;
+    let mut i = owned(&app, &id, &a).await?;
+    if let Some(v) = replay(
+        &app,
+        &a,
+        &headers,
+        &id,
+        if published { "publish" } else { "unpublish" },
+        &b,
+    )
+    .await?
+    {
+        return Ok(Json(v));
+    }
+    check_revision(&i, &b)?;
+    if published {
+        i.validate_public_urls(app.config.allow_local_urls)
+            .map_err(Error::invalid)?;
+        let missing = i.readiness();
+        if !missing.is_empty() {
+            return Err(Error::invalid(missing.join(" ")));
+        }
+    }
+    i.published = published;
+    i.revision += 1;
+    Ok(Json(
+        mutate(
+            &app,
+            &a,
+            &headers,
+            &id,
+            if published { "publish" } else { "unpublish" },
+            &b,
+            i,
+            false,
+            false,
+        )
+        .await?,
+    ))
+}
+async fn rotate(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(b): Json<Value>,
+) -> Result<Json<Value>> {
+    let a = actor(&app, &headers).await?;
+    let mut i = owned(&app, &id, &a).await?;
+    if let Some(v) = replay(&app, &a, &headers, &id, "rotate_secret", &b).await? {
+        return Ok(Json(v));
+    }
+    check_revision(&i, &b)?;
+    i.revision += 1;
+    Ok(Json(
+        mutate(&app, &a, &headers, &id, "rotate_secret", &b, i, false, true).await?,
+    ))
+}
+async fn history(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>> {
+    let a = actor(&app, &headers).await?;
+    owned(&app, &id, &a).await?;
+    let rows=sqlx::query("SELECT id,actor_uuid,action,detail,created_at::text FROM events WHERE interface_id=$1 ORDER BY id DESC LIMIT 200").bind(id).fetch_all(&app.db).await?;
+    Ok(Json(
+        json!({"events":rows.iter().map(|r|json!({"id":r.get::<i64,_>("id"),"actor_uuid":r.get::<String,_>("actor_uuid"),"action":r.get::<String,_>("action"),"detail":r.get::<Value,_>("detail"),"created_at":r.get::<String,_>("created_at")})).collect::<Vec<_>>()}),
+    ))
+}
+async fn requests(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>> {
+    let a = actor(&app, &headers).await?;
+    owned(&app, &id, &a).await?;
+    Ok(Json(
+        internal(
+            &app,
+            reqwest::Method::GET,
+            &format!("/{id}/requests?actor_uuid={}", a.uuid),
+            None,
+            None,
+        )
+        .await?,
+    ))
+}
+async fn request_status(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(mut b): Json<Value>,
+) -> Result<Json<Value>> {
+    let a = actor(&app, &headers).await?;
+    owned(&app, &id, &a).await?;
+    b.as_object_mut()
+        .ok_or_else(|| Error::invalid("Expected a request object."))?
+        .insert("actor_uuid".into(), json!(a.uuid));
+    Ok(Json(
+        internal(
+            &app,
+            reqwest::Method::POST,
+            &format!("/{id}/requests"),
+            Some(&b),
+            Some(&request_key(&headers)?),
+        )
+        .await?,
+    ))
+}
+async fn release(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(b): Json<Value>,
+) -> Result<Json<Value>> {
+    let a = actor(&app, &headers).await?;
+    let mut i = owned(&app, &id, &a).await?;
+    if let Some(v) = replay(&app, &a, &headers, &id, "release", &b).await? {
+        return Ok(Json(v));
+    }
+    check_revision(&i, &b)?;
+    let version = field(&b, "version")?;
+    if version.len() > 60
+        || !version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-_+".contains(&b))
+    {
+        return Err(Error::invalid(
+            "Use a version containing letters, digits, dots, hyphens, underscores or plus signs.",
+        ));
+    }
+    if i.releases.iter().any(|r| r.version == version) {
+        return Err(Error::conflict("That version has already been released."));
+    }
+    let items = b["assets"]
+        .as_array()
+        .filter(|a| !a.is_empty() && a.len() <= 20)
+        .ok_or_else(|| Error::invalid("Upload at least one release file (at most 20)."))?;
+    let mut assets = Vec::new();
+    for item in items {
+        let platform = field(item, "platform")?;
+        if platform == "web" || !PLATFORMS.contains(&platform) {
+            return Err(Error::invalid("Choose a downloadable platform."));
+        }
+        let upload_id = Uuid::parse_str(field(item, "upload_id")?)
+            .map_err(|_| Error::invalid("Invalid upload ID."))?;
+        let row=sqlx::query("SELECT filename,size,sha256 FROM uploads WHERE id=$1 AND interface_id=$2 AND category='release'").bind(upload_id).bind(&id).fetch_optional(&app.db).await?.ok_or_else(||Error::invalid("Release file does not belong to this interface."))?;
+        assets.push(ReleaseAsset {
+            platform: platform.into(),
+            upload_id: upload_id.to_string(),
+            url: uploads::url(&app, &id, upload_id),
+            filename: row.get("filename"),
+            size: row.get::<i64, _>("size") as u64,
+            sha256: row.get("sha256"),
+        });
+    }
+    let notes = b["notes"].as_str().unwrap_or("");
+    if notes.len() > 20000 {
+        return Err(Error::invalid(
+            "Release notes cannot exceed 20,000 characters.",
+        ));
+    }
+    i.releases.insert(
+        0,
+        Release {
+            id: Uuid::new_v4().to_string(),
+            version: version.into(),
+            notes: notes.into(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+            assets,
+        },
+    );
+    i.revision += 1;
+    Ok(Json(
+        mutate(&app, &a, &headers, &id, "release", &b, i, false, false).await?,
+    ))
+}
+/// Persist the intent before remote synchronization. Retries resume the same remote
+/// idempotency key, so a crash never duplicates a secret rotation or loses its result.
+#[allow(clippy::too_many_arguments)]
+pub async fn mutate(
+    app: &App,
+    a: &Account,
+    headers: &HeaderMap,
+    id: &str,
+    action: &str,
+    body: &Value,
+    proposed: Interface,
+    create: bool,
+    rotate: bool,
+) -> Result<Value> {
+    let key = request_key(headers)?;
+    let hash = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(
+            &json!({"id":id,"action":action,"body":body})
+        )?)
+    );
+    let mut tx = app.db.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(format!("{}:{key}", a.uuid))
+        .execute(&mut *tx)
+        .await?;
+    let old=sqlx::query("SELECT id,request_hash,proposed_state,response_cipher FROM operations WHERE actor_uuid=$1 AND key=$2").bind(&a.uuid).bind(&key).fetch_optional(&mut *tx).await?;
+    let (op_id, i) = if let Some(old) = old {
+        if old.get::<String, _>("request_hash") != hash {
+            return Err(Error::conflict(
+                "This Idempotency-Key was used for a different operation.",
+            ));
+        }
+        if let Some(saved) = old.get::<Option<String>, _>("response_cipher") {
+            lock_owned(&mut tx, id, a).await?;
+            let response = app.unseal(&saved)?;
+            tx.commit().await?;
+            return Ok(response);
+        }
+        (
+            old.get::<Uuid, _>("id"),
+            serde_json::from_value::<Interface>(old.get::<Value, _>("proposed_state"))?,
+        )
+    } else {
+        let op_id = Uuid::new_v4();
+        let value = serde_json::to_value(&proposed)?;
+        if create {
+            sqlx::query("INSERT INTO interfaces(interface_id,state,revision,pending_operation) VALUES($1,$2,0,$3)").bind(id).bind(&value).bind(op_id).execute(&mut *tx).await?;
+        } else {
+            let row=sqlx::query("SELECT state,revision,pending_operation FROM interfaces WHERE interface_id=$1 FOR UPDATE").bind(id).fetch_one(&mut *tx).await?;
+            let current: Interface = serde_json::from_value(row.get("state"))?;
+            if !current.is_creator(&a.uuid) {
+                return Err(Error::forbidden());
+            }
+            if row.get::<i64, _>("revision") != proposed.revision - 1 {
+                return Err(Error::conflict(
+                    "This interface changed. Reload before saving.",
+                ));
+            }
+            if row.get::<Option<Uuid>, _>("pending_operation").is_some() {
+                return Err(Error::conflict(
+                    "An earlier save is waiting for Accounts. Retry that save before making another change.",
+                ));
+            }
+            sqlx::query("UPDATE interfaces SET pending_operation=$2 WHERE interface_id=$1")
+                .bind(id)
+                .bind(op_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        sqlx::query("INSERT INTO operations(id,actor_uuid,key,request_hash,target_id,proposed_state,action,is_creation,rotates_secret) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)").bind(op_id).bind(&a.uuid).bind(&key).bind(hash).bind(id).bind(value).bind(action).bind(create).bind(rotate).execute(&mut *tx).await?;
+        (op_id, proposed)
+    };
+    tx.commit().await?;
+    complete_operation(app, a, id, action, op_id, i, create, rotate).await
+}
+#[allow(clippy::too_many_arguments)]
+async fn complete_operation(
+    app: &App,
+    a: &Account,
+    id: &str,
+    action: &str,
+    op_id: Uuid,
+    i: Interface,
+    create: bool,
+    rotate: bool,
+) -> Result<Value> {
+    let sync = json!({"interface_id":i.interface_id,"actor_uuid":a.uuid,"revision":i.revision,"name":i.name,"logo_url":i.logo_url,"kind":i.kind,"app_ids":i.app_ids,"redirect_uris":i.redirect_uris,"allowed_origins":i.allowed_origins,"branding":i.branding,"signin_config":i.signin_config,"app_descriptions":i.app_descriptions,"active":true,"rotate_secret":rotate});
+    let remote = match internal(
+        app,
+        reqwest::Method::POST,
+        "/sync",
+        Some(&sync),
+        Some(&op_id.to_string()),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            if matches!(e.status.as_u16(), 400 | 401 | 403 | 404 | 422)
+                && !e.code.starts_with("idempotency_")
+            {
+                let mut tx = app.db.begin().await?;
+                if create {
+                    sqlx::query("DELETE FROM interfaces WHERE interface_id=$1 AND pending_operation=$2 AND revision=0").bind(id).bind(op_id).execute(&mut *tx).await?;
+                } else {
+                    sqlx::query("UPDATE interfaces SET pending_operation=NULL WHERE interface_id=$1 AND pending_operation=$2").bind(id).bind(op_id).execute(&mut *tx).await?;
+                }
+                sqlx::query("DELETE FROM operations WHERE id=$1 AND response_cipher IS NULL")
+                    .bind(op_id)
+                    .execute(&mut *tx)
+                    .await?;
+                tx.commit().await?;
+            }
+            return Err(e);
+        }
+    };
+    let mut response = json!({"interface":i});
+    if let Some(secret) = remote.get("interface_secret") {
+        response["interface_secret"] = secret.clone();
+    }
+    let mut tx = app.db.begin().await?;
+    lock_owned(&mut tx, id, a).await?;
+    sqlx::query("SELECT id FROM operations WHERE id=$1 FOR UPDATE")
+        .bind(op_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    let saved: Option<String> =
+        sqlx::query_scalar("SELECT response_cipher FROM operations WHERE id=$1")
+            .bind(op_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if let Some(saved) = saved {
+        let response = app.unseal(&saved)?;
+        tx.commit().await?;
+        return Ok(response);
+    }
+    sqlx::query("UPDATE interfaces SET state=$2,revision=$3,pending_operation=NULL,updated_at=now() WHERE interface_id=$1 AND pending_operation=$4").bind(id).bind(serde_json::to_value(&i)?).bind(i.revision).bind(op_id).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO events(interface_id,actor_uuid,action,detail) VALUES($1,$2,$3,$4)")
+        .bind(id)
+        .bind(&a.uuid)
+        .bind(action)
+        .bind(json!({"revision":i.revision}))
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE operations SET response_cipher=$2 WHERE id=$1")
+        .bind(op_id)
+        .bind(app.seal(&response)?)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(response)
+}
+
+async fn replay(
+    app: &App,
+    a: &Account,
+    headers: &HeaderMap,
+    id: &str,
+    action: &str,
+    body: &Value,
+) -> Result<Option<Value>> {
+    let key = request_key(headers)?;
+    let hash = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(
+            &json!({"id":id,"action":action,"body":body})
+        )?)
+    );
+    let mut tx = app.db.begin().await?;
+    lock_owned(&mut tx, id, a).await?;
+    let row = sqlx::query(
+        "SELECT request_hash,response_cipher FROM operations WHERE actor_uuid=$1 AND key=$2",
+    )
+    .bind(&a.uuid)
+    .bind(key)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(row) = row {
+        if row.get::<String, _>("request_hash") != hash {
+            return Err(Error::conflict(
+                "This Idempotency-Key was used for another request.",
+            ));
+        }
+        if let Some(saved) = row.get::<Option<String>, _>("response_cipher") {
+            let response = app.unseal(&saved)?;
+            tx.commit().await?;
+            return Ok(Some(response));
+        }
+    }
+    tx.commit().await?;
+    Ok(None)
+}
+
+async fn lock_owned(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    id: &str,
+    a: &Account,
+) -> Result<Interface> {
+    let state: Value =
+        sqlx::query_scalar("SELECT state FROM interfaces WHERE interface_id=$1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut **tx)
+            .await?
+            .ok_or_else(Error::missing)?;
+    let current: Interface = serde_json::from_value(state)?;
+    if !current.is_creator(&a.uuid) {
+        return Err(Error::forbidden());
+    }
+    Ok(current)
+}
+
+async fn cells_link(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(b): Json<Value>,
+) -> Result<Json<Value>> {
+    let a = actor(&app, &headers).await?;
+    let mut i = owned(&app, &id, &a).await?;
+    if let Some(mut v) = replay(&app, &a, &headers, &id, "cells_link", &b).await? {
+        v["cell_id"] = b["cell_id"].clone();
+        v["callback_url"] = b["callback_url"].clone();
+        return Ok(Json(v));
+    }
+    let cell_id = field(&b, "cell_id")?;
+    let callback = field(&b, "callback_url")?;
+    if cell_id.len() > 100
+        || !cell_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(Error::invalid("Invalid Cell ID."));
+    }
+    http_url(callback, true).map_err(Error::invalid)?;
+    let origins: Vec<String> =
+        serde_json::from_value(b.get("allowed_origins").cloned().unwrap_or(json!([])))?;
+    if !i.redirect_uris.iter().any(|u| u == callback) {
+        i.redirect_uris.push(callback.into());
+    }
+    for origin in origins {
+        if !i.allowed_origins.contains(&origin) {
+            i.allowed_origins.push(origin);
+        }
+    }
+    i.revision += 1;
+    i.validate().map_err(Error::invalid)?;
+    let mut response = mutate(&app, &a, &headers, &id, "cells_link", &b, i, false, false).await?;
+    response["cell_id"] = json!(cell_id);
+    response["callback_url"] = json!(callback);
+    Ok(Json(response))
+}
+
+async fn management_view(app: &App, i: &Interface, a: &Account) -> Result<Value> {
+    let pending=sqlx::query("SELECT o.action,o.actor_uuid FROM interfaces i JOIN operations o ON i.pending_operation=o.id WHERE i.interface_id=$1").bind(&i.interface_id).fetch_optional(&app.db).await?;
+    let mut v = serde_json::to_value(i)?;
+    v["pending_operation"]=pending.map(|r|json!({"action":r.get::<String,_>("action"),"can_resume":r.get::<String,_>("actor_uuid")==a.uuid})).unwrap_or(Value::Null);
+    Ok(v)
+}
+async fn resume(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>> {
+    let a = actor(&app, &headers).await?;
+    Ok(Json(
+        resume_operation(&app, &a, &id, &request_key(&headers)?).await?,
+    ))
+}
+
+pub async fn resume_operation(app: &App, a: &Account, id: &str, key: &str) -> Result<Value> {
+    let mut tx = app.db.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(format!("resume:{}:{key}", a.uuid))
+        .execute(&mut *tx)
+        .await?;
+    lock_owned(&mut tx, id, a).await?;
+    let receipt = sqlx::query(
+        "SELECT target_id,operation_id FROM operation_resumes WHERE actor_uuid=$1 AND key=$2",
+    )
+    .bind(&a.uuid)
+    .bind(key)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let op_id = if let Some(receipt) = receipt {
+        if receipt.get::<String, _>("target_id") != id {
+            return Err(Error::conflict(
+                "This Idempotency-Key was used to resume another interface.",
+            ));
+        }
+        receipt.get::<Uuid, _>("operation_id")
+    } else {
+        let op_id: Option<Uuid> = sqlx::query_scalar(
+            "SELECT pending_operation FROM interfaces WHERE interface_id=$1 FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let Some(op_id) = op_id else {
+            tx.commit().await?;
+            return Ok(json!({"interface":load(app,id).await?}));
+        };
+        sqlx::query("INSERT INTO operation_resumes(actor_uuid,key,target_id,operation_id) VALUES($1,$2,$3,$4)")
+            .bind(&a.uuid).bind(key).bind(id).bind(op_id).execute(&mut *tx).await?;
+        op_id
+    };
+    let row=sqlx::query("SELECT id,actor_uuid,proposed_state,action,is_creation,rotates_secret,response_cipher FROM operations WHERE id=$1")
+        .bind(op_id).fetch_one(&mut *tx).await?;
+    if row.get::<String, _>("actor_uuid") != a.uuid {
+        return Err(Error::new(
+            403,
+            "pending_author_required",
+            "The creator who started this save must resume it.",
+        ));
+    }
+    if let Some(saved) = row.get::<Option<String>, _>("response_cipher") {
+        let response = app.unseal(&saved)?;
+        tx.commit().await?;
+        return Ok(response);
+    }
+    tx.commit().await?;
+    let i: Interface = serde_json::from_value(row.get("proposed_state"))?;
+    complete_operation(
+        app,
+        a,
+        id,
+        &row.get::<String, _>("action"),
+        row.get("id"),
+        i,
+        row.get("is_creation"),
+        row.get("rotates_secret"),
+    )
+    .await
+}

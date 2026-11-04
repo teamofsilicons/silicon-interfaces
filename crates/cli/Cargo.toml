@@ -1,0 +1,16 @@
+[package]
+name = "silicon-interfaces-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+[[bin]]
+name = "silicon-interfaces"
+path = "src/main.rs"
+[dependencies]
+silicon-interfaces-client.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+uuid.workspace = true
+clap = { version = "4", features = ["derive", "env"] }
+anyhow = "1"

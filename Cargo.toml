@@ -1,0 +1,22 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/server", "crates/client", "crates/cli"]
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT"
+[workspace.dependencies]
+silicon-interfaces-core = { path = "crates/core" }
+silicon-interfaces-client = { path = "crates/client" }
+silicon-accounts-client = { path = "../silicon-accounts/crates/client" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls", "stream"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+[profile.dev]
+debug = 0
+[profile.dev.package."*"]
+debug = 0

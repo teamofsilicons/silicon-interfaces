@@ -1,0 +1,104 @@
+# Service operation
+
+This repository is implemented and tested locally. The addresses below describe
+the intended service configuration; they are not evidence of a deployed service.
+
+## Runtime
+
+Build the Rust workspace with `cargo build --release --workspace`. Run
+`target/release/interfaces-api` with these environment variables supplied by the
+deployment's secret/configuration manager:
+
+| Variable | Purpose |
+| --- | --- |
+| `INTERFACES_DATABASE_URL` | PostgreSQL database for the registry. Migrations run at startup. |
+| `INTERFACES_ACCOUNTS_URL` | Accounts issuer and API base URL. |
+| `ACCOUNTS_INTERNAL_TOKEN` | Shared internal-service credential accepted by Accounts. |
+| `INTERFACES_SEAL_KEY` | Stable random secret of at least 32 characters used to encrypt operation results. |
+| `INTERFACES_PUBLIC_URL` | Externally reachable API base used to construct upload/download URLs. |
+| `INTERFACES_DATA_DIR` | Persistent directory holding image and release bytes. |
+| `INTERFACES_BIND` | Listener, default `127.0.0.1:8670`. |
+| `INTERFACES_ALLOW_LOCAL_URLS` | Leave unset in production; only `true` enables local listing URLs in fixture stacks. |
+| `INTERFACES_DEVELOPER_PROXY_IP` | Exact public source IP of the Developer host; gives that shared BFF a larger bounded request budget. Reverify it when the host changes. |
+| `INTERFACES_UPLOAD_QUOTA_BYTES` | Total committed and reserved upload bytes, default 10 GiB; minimum 512 MiB. Set below the actual available disk capacity with room for the database, filesystem and backups. |
+| `INTERFACES_UPLOAD_CONCURRENCY` | Maximum simultaneous receiving/finalizing uploads across service instances, default 4 (range 1–64). |
+| `INTERFACES_UPLOAD_TIMEOUT_SECONDS` | Total upload deadline, default 900 seconds (range 30–3600). |
+
+The readiness endpoint is `GET /health/ready` and checks the database. The API
+requires a Developer or Silicon Interfaces audience token for management and
+validates it with the official Accounts client and live userinfo. The public
+catalog does not receive management credentials.
+
+The API bounds per-client request rates and its in-memory client table. Ordinary
+clients receive 120 requests per minute; the configured Developer host and the
+local catalog have a larger 12,000-per-minute budget so a shared BFF does not
+get a small shared quota. Caddy must overwrite `X-Forwarded-For` with the actual
+remote address on both sites; the services only accept its single IP from a
+loopback peer and ignore forwarded headers from remote peers. Keep the API and
+catalog listeners on loopback and restrict access to that host. Limits are
+per process, not a distributed quota, and restart resets the window.
+
+Run the catalog with Node 20+ using `node web/server.mjs`. Configure
+`INTERFACES_API_URL`, `DEVELOPER_URL`, `HOST`, and `PORT`. See
+[the catalog guide](../web/README.md). Terminate public HTTPS at the deployment's
+reverse proxy and allow the intended upload sizes (10 MiB images, 512 MiB releases).
+
+Public `GET /v1/interfaces` returns published entries only, in updated order,
+with optional `q`, `limit` (1–100, default 50) and `offset` (0–100000). Its
+`pagination` object contains `limit`, `offset` and `has_more`. Clients which
+previously assumed an unbounded response must request subsequent pages. The CLI
+offers `list --limit` and `list --offset`; the public site includes page links.
+Search is a case-insensitive literal substring over ID, name and description.
+Substring search can still scan published rows, so retain edge rate limiting.
+All API replicas sharing the registry database must also share the same upload
+directory. Upload reservations are coordinated in PostgreSQL before bytes are
+accepted; requests without a length reserve the category maximum. Failed or
+interrupted uploads retain their reserved capacity during a cleanup grace period.
+The cleanup worker removes abandoned temporary and uncommitted files after that
+period, while retaining active and committed uploads. Monitor free disk and the
+quota: the service returns 429 when upload slots are busy and 507 when capacity
+is exhausted. Committed uploads count toward the quota even when unpublished.
+
+## Coordinated release
+
+Accounts, Apps, Cells, and the shared developer portal contain accompanying
+source changes. Deploy compatible APIs and migrations before enabling their new
+UI. The Developer BFF needs `INTERFACES_API_URL` and `CELLS_API_URL`. Cells needs
+its Accounts configuration and `CELLS_INTERFACES_URL`. The new Cells JS helper
+and Accounts SDK methods must be released before documentation can describe
+them as available in published packages.
+
+Accounts maintains interface eligibility and reviewed requests independently
+of app verification. Its operator guide is
+`silicon-accounts/docs/operations/interface-eligibility.md`; use those controls
+when granting verified or trusted eligibility. A request never grants itself.
+
+Existing Apps rows deserialize the three interface metadata fields as null.
+Their original publishing eligibility remains valid until creators supply
+metadata. New apps require an interface API documentation URL for publishing.
+No bulk rewrite of existing app descriptions or licenses is needed.
+
+## Durable operations and recovery
+
+Keep PostgreSQL, the upload directory, and the encryption key together in the
+backup/restore plan. Losing the key prevents recovery of encrypted secret-bearing
+responses; replacing it is not a routine restart operation.
+
+Management writes use a stable `Idempotency-Key` and expected `revision`. The
+registry reserves a proposed change before synchronizing it with Accounts. It
+commits the encrypted result before acknowledging receipt to Accounts. An
+uncertain network result leaves a pending operation that the original creator
+can resume from the portal; the resume request also has a durable receipt.
+Retries recover the original result instead of repeating secret rotation.
+
+Do not delete an uncertain operation or manually advance a registry revision to
+clear an error. Resolve the upstream problem and resume it. Creator changes and
+secret receipt reads serialize against current ownership. Public listings
+exclude unfinished drafts, authentication configuration, and trust kind.
+
+Uploaded files stay private until their published interface references them in
+its logo, cover, gallery, or releases. Unpublishing removes public listing and
+download access while preserving the creator's configuration and files.
+
+The bundled CLI currently supports public `list` and `show`; creation and
+management are implemented in the shared developer portal and authenticated API.

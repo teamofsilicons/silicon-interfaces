@@ -1,0 +1,32 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Interfaces acceptance client</title>
+<style>body{font:16px system-ui;background:#faf9f6;color:#252622;max-width:800px;margin:60px auto;padding:24px}h1{font:44px Georgia}button,input{font:inherit;padding:10px 15px;margin:6px}button{background:#23372c;color:white;border:0;border-radius:6px}button:disabled{opacity:.4}pre{white-space:pre-wrap;background:white;padding:20px;border:1px solid #ddd}label{display:block}</style>
+<h1>Interfaces acceptance client</h1><p>This local test client verifies the real Accounts authorization flow and calls the target app APIs. It does not show tokens.</p>
+<label>Interface ID <input id="interface" value="potato-e2e"></label><button id="signin">Sign in</button><button id="refresh" disabled>Renew app access</button><button id="inspect" disabled>Inspect session</button><button id="probe" disabled>Call target app APIs</button><button id="logout" disabled>Sign out</button><pre id="status">Ready to sign in.</pre>
+<script type="module">
+const A='http://localhost:8760',redirect='http://localhost:8672/callback';
+const out=document.querySelector('#status'), id=document.querySelector('#interface');let session=null,pending=null;
+const b64=b=>btoa(String.fromCharCode(...new Uint8Array(b))).replaceAll('+','-').replaceAll('/','_').replaceAll('=','');
+function display(value){out.textContent=typeof value==='string'?value:JSON.stringify(value,null,2);}
+function tokenScopes(token){try{const part=token.split('.')[1].replaceAll('-','+').replaceAll('_','/');return JSON.parse(atob(part)).scope;}catch{return null;}}
+function summary(s){return {signed_in:true,interface_id:id.value,account:s.account,apps:Object.entries(s.apps??{}).map(([app,data])=>({app_id:app,expires_in:data.expires_in,has_access_token:!!data.access_token,authorized_scopes:tokenScopes(data.access_token)})),has_refresh_token:!!s.refresh_token};}
+function controls(){for(const key of ['refresh','inspect','probe','logout'])document.getElementById(key).disabled=!session;}
+async function post(path,body,key=crypto.randomUUID()){
+ const r=await fetch(A+path,{method:'POST',headers:{'Content-Type':'application/json','Idempotency-Key':key},body:JSON.stringify(body)});const data=await r.json();if(!r.ok)throw Error(data.error?.message||data.error_description||data.error||`HTTP ${r.status}`);return data;
+}
+document.querySelector('#signin').onclick=async()=>{
+ const verifier=b64(crypto.getRandomValues(new Uint8Array(32))),state=crypto.randomUUID();const challenge=b64(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(verifier)));
+ sessionStorage.setItem('interface-qa-flow',JSON.stringify({verifier,state,interface_id:id.value,key:crypto.randomUUID()}));
+ location.href=A+'/interface-authorize?'+new URLSearchParams({interface_id:id.value,redirect_uri:redirect,state,code_challenge:challenge,code_challenge_method:'S256'});
+};
+document.querySelector('#refresh').onclick=async()=>{try{pending??={key:crypto.randomUUID(),token:session.refresh_token};session=await post('/v1/interface-auth/token',{interface_id:id.value,grant_type:'refresh_token',refresh_token:pending.token},pending.key);pending=null;display(summary(session));controls();}catch(e){display(e.message)}};
+document.querySelector('#inspect').onclick=async()=>{try{display(await post('/v1/interface-auth/introspect',{interface_id:id.value,refresh_token:session.refresh_token}));}catch(e){display(e.message)}};
+document.querySelector('#probe').onclick=async()=>{try{const results=[];for(const [app,data]of Object.entries(session.apps??{})){if(!['silicon-apps','silicon-interfaces'].includes(app))continue;const r=await fetch('/probe',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({app_id:app,access_token:data.access_token})});results.push(await r.json());}display({target_api_results:results});}catch(e){display(e.message)}};
+document.querySelector('#logout').onclick=async()=>{try{await post('/v1/interface-auth/revoke',{interface_id:id.value,refresh_token:session.refresh_token});const result=await post('/v1/interface-auth/introspect',{interface_id:id.value,refresh_token:session.refresh_token});session=null;controls();display({signed_out:true,introspection:result});}catch(e){display(e.message)}};
+const query=new URLSearchParams(location.search);
+if(query.has('code')||query.has('error')){
+ try{const flow=JSON.parse(sessionStorage.getItem('interface-qa-flow'));if(!flow||query.get('state')!==flow.state)throw Error('State mismatch.');id.value=flow.interface_id;
+  if(query.has('error')){display({denied:true,error:query.get('error')});sessionStorage.removeItem('interface-qa-flow');history.replaceState({},'',redirect);}
+  else{session=await post('/v1/interface-auth/token',{interface_id:id.value,grant_type:'authorization_code',code:query.get('code'),redirect_uri:redirect,code_verifier:flow.verifier},flow.key);sessionStorage.removeItem('interface-qa-flow');history.replaceState({},'',redirect);display(summary(session));controls();}
+ }catch(e){display(e.message);}
+}
+</script></html>

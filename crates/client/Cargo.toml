@@ -1,0 +1,8 @@
+[package]
+name = "silicon-interfaces-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+[dependencies]
+reqwest.workspace = true
+serde_json.workspace = true
