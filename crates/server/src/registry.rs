@@ -425,6 +425,24 @@ async fn release(
         mutate(&app, &a, &headers, &id, "release", &b, i, false, false).await?,
     ))
 }
+fn sync_payload(i: &Interface, actor: &str, action: &str, rotate: bool) -> Value {
+    let mut sync = json!({"interface_id":i.interface_id,"actor_uuid":actor,"revision":i.revision,"name":i.name,"logo_url":i.logo_url,"kind":i.kind,"app_ids":i.app_ids,"redirect_uris":i.redirect_uris,"allowed_origins":i.allowed_origins,"cell_broker":i.cell_broker,"branding":i.branding,"signin_config":i.signin_config,"app_descriptions":i.app_descriptions,"active":true,"rotate_secret":rotate});
+    if action == "cells_unlink" {
+        sync["cell_broker_cleanup"] = json!(true);
+    }
+    sync
+}
+
+fn operation_response(app: &App, saved: &str) -> Result<Value> {
+    let response = app.unseal(saved)?;
+    if response == json!({"cell_link_cancelled":true}) {
+        return Err(Error::conflict(
+            "This Cell-link operation was safely cancelled. Start a new selection.",
+        ));
+    }
+    Ok(response)
+}
+
 /// Persist the intent before remote synchronization. Retries resume the same remote
 /// idempotency key, so a crash never duplicates a secret rotation or loses its result.
 #[allow(clippy::too_many_arguments)]
@@ -460,7 +478,7 @@ pub async fn mutate(
         }
         if let Some(saved) = old.get::<Option<String>, _>("response_cipher") {
             lock_owned(&mut tx, id, a).await?;
-            let response = app.unseal(&saved)?;
+            let response = operation_response(app, &saved)?;
             tx.commit().await?;
             return Ok(response);
         }
@@ -512,10 +530,7 @@ async fn complete_operation(
     create: bool,
     rotate: bool,
 ) -> Result<Value> {
-    let mut sync = json!({"interface_id":i.interface_id,"actor_uuid":a.uuid,"revision":i.revision,"name":i.name,"logo_url":i.logo_url,"kind":i.kind,"app_ids":i.app_ids,"redirect_uris":i.redirect_uris,"allowed_origins":i.allowed_origins,"cell_broker":i.cell_broker,"branding":i.branding,"signin_config":i.signin_config,"app_descriptions":i.app_descriptions,"active":true,"rotate_secret":rotate});
-    if action == "cells_unlink" {
-        sync["cell_broker_cleanup"] = json!(true);
-    }
+    let sync = sync_payload(&i, &a.uuid, action, rotate);
     let remote = match internal(
         app,
         reqwest::Method::POST,
@@ -527,7 +542,8 @@ async fn complete_operation(
     {
         Ok(v) => v,
         Err(e) => {
-            if matches!(e.status.as_u16(), 400 | 401 | 403 | 404 | 422)
+            if action != "cells_link"
+                && matches!(e.status.as_u16(), 400 | 401 | 403 | 404 | 422)
                 && !e.code.starts_with("idempotency_")
             {
                 let mut tx = app.db.begin().await?;
@@ -561,7 +577,7 @@ async fn complete_operation(
             .fetch_one(&mut *tx)
             .await?;
     if let Some(saved) = saved {
-        let response = app.unseal(&saved)?;
+        let response = operation_response(app, &saved)?;
         tx.commit().await?;
         return Ok(response);
     }
@@ -613,7 +629,7 @@ async fn replay(
             ));
         }
         if let Some(saved) = row.get::<Option<String>, _>("response_cipher") {
-            let response = app.unseal(&saved)?;
+            let response = operation_response(app, &saved)?;
             tx.commit().await?;
             return Ok(Some(response));
         }
@@ -665,6 +681,175 @@ fn require_existing_origins(requested: &[String], allowed: &[String]) -> Result<
     Ok(())
 }
 
+/// Recover only the pending Cell link that the exact old-Cell unlink names.
+/// Accounts serializes reconciliation with sync and either confirms the exact
+/// committed request or durably cancels it before a delayed request can run.
+async fn reconcile_pending_cell_link(
+    app: &App,
+    id: &str,
+    cell_id: &str,
+    callback: &str,
+    generation: i64,
+) -> Result<()> {
+    let mut tx = app.db.begin().await?;
+    let row = sqlx::query(
+        "SELECT state,revision,pending_operation FROM interfaces WHERE interface_id=$1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(Error::missing)?;
+    let Some(op): Option<Uuid> = row.get("pending_operation") else {
+        tx.commit().await?;
+        return Ok(());
+    };
+    let current: Interface = serde_json::from_value(row.get::<Value, _>("state"))?;
+    let revision: i64 = row.get("revision");
+    let pending=sqlx::query("SELECT actor_uuid,target_id,action,is_creation,rotates_secret,proposed_state,response_cipher FROM operations WHERE id=$1 FOR UPDATE")
+        .bind(op).fetch_optional(&mut *tx).await?.ok_or_else(||Error::conflict("The pending Interface operation requires operator reconciliation."))?;
+    if pending.get::<String, _>("action") != "cells_link" {
+        tx.commit().await?;
+        return Ok(());
+    }
+    let actor: String = pending.get("actor_uuid");
+    let proposed: Interface = serde_json::from_value(pending.get::<Value, _>("proposed_state"))?;
+    let matches = pending.get::<String, _>("target_id") == id
+        && pending.get::<String, _>("action") == "cells_link"
+        && !pending.get::<bool, _>("is_creation")
+        && !pending.get::<bool, _>("rotates_secret")
+        && pending
+            .get::<Option<String>, _>("response_cipher")
+            .is_none()
+        && current.is_creator(&actor)
+        && proposed.interface_id == id
+        && revision.checked_add(1) == Some(proposed.revision)
+        && proposed.cell_broker.as_ref().is_some_and(|b| {
+            b.active
+                && b.cell_id == cell_id
+                && b.callback_url == callback
+                && b.generation == generation
+        });
+    if !matches {
+        return Err(Error::conflict(
+            "An unrelated Interface update is pending; reconcile it before unlinking.",
+        ));
+    }
+    let sync = sync_payload(&proposed, &actor, "cells_link", false);
+    tx.commit().await?;
+
+    let result = internal(
+        app,
+        reqwest::Method::POST,
+        "/sync/reconcile",
+        Some(&sync),
+        Some(&op.to_string()),
+    )
+    .await?;
+    if !result.as_object().is_some_and(|v| v.len() == 2)
+        || result["revision"].as_i64() != Some(proposed.revision)
+        || !matches!(result["status"].as_str(), Some("committed" | "cancelled"))
+    {
+        return Err(Error::conflict(
+            "Accounts did not confirm the exact pending Cell link.",
+        ));
+    }
+    let committed = result["status"] == "committed";
+    let mut tx = app.db.begin().await?;
+    let row = sqlx::query(
+        "SELECT state,revision,pending_operation FROM interfaces WHERE interface_id=$1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(Error::missing)?;
+    let operation=sqlx::query("SELECT actor_uuid,target_id,action,is_creation,rotates_secret,proposed_state,response_cipher FROM operations WHERE id=$1 FOR UPDATE")
+        .bind(op).fetch_optional(&mut *tx).await?.ok_or_else(||Error::conflict("The pending Interface operation changed."))?;
+    let same = operation.get::<String, _>("actor_uuid") == actor
+        && operation.get::<String, _>("target_id") == id
+        && operation.get::<String, _>("action") == "cells_link"
+        && !operation.get::<bool, _>("is_creation")
+        && !operation.get::<bool, _>("rotates_secret")
+        && operation.get::<Value, _>("proposed_state") == serde_json::to_value(&proposed)?;
+    if !same {
+        return Err(Error::conflict("The pending Interface operation changed."));
+    }
+    let saved: Option<String> = operation.get("response_cipher");
+    if row.get::<Option<Uuid>, _>("pending_operation") != Some(op) {
+        // A concurrent normal resume may already have completed this exact
+        // operation. Never infer a cancellation from missing state.
+        let Some(saved) = saved else {
+            return Err(Error::conflict("The pending Interface operation changed."));
+        };
+        let value = app.unseal(&saved)?;
+        if (committed && value != json!({"interface":proposed}))
+            || (!committed && value != json!({"cell_link_cancelled":true}))
+        {
+            return Err(Error::conflict("The pending Interface result changed."));
+        }
+        tx.commit().await?;
+        return Ok(());
+    }
+    let observed: Interface = serde_json::from_value(row.get::<Value, _>("state"))?;
+    if saved.is_some()
+        || row.get::<i64, _>("revision") != revision
+        || serde_json::to_value(observed)? != serde_json::to_value(&current)?
+    {
+        return Err(Error::conflict("The pending Interface operation changed."));
+    }
+    let response = if committed {
+        sqlx::query("UPDATE interfaces SET state=$2,revision=$3,pending_operation=NULL,updated_at=now() WHERE interface_id=$1 AND pending_operation=$4")
+            .bind(id).bind(serde_json::to_value(&proposed)?).bind(proposed.revision).bind(op).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO events(interface_id,actor_uuid,action,detail) VALUES($1,$2,'cells_link',$3)")
+            .bind(id).bind(&actor).bind(json!({"revision":proposed.revision})).execute(&mut *tx).await?;
+        json!({"interface":proposed})
+    } else {
+        sqlx::query("UPDATE interfaces SET pending_operation=NULL WHERE interface_id=$1 AND pending_operation=$2")
+            .bind(id).bind(op).execute(&mut *tx).await?;
+        json!({"cell_link_cancelled":true})
+    };
+    sqlx::query("UPDATE operations SET response_cipher=$2 WHERE id=$1 AND response_cipher IS NULL")
+        .bind(op)
+        .bind(app.seal(&response)?)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// A new selection may advance past a lost older Cell-link operation. Only the
+/// service-authenticated link path calls this; unrelated updates stay pending.
+pub(crate) async fn reconcile_older_pending_cell_link(
+    app: &App,
+    id: &str,
+    new_generation: i64,
+) -> Result<()> {
+    let pending:Option<(String,Value)>=sqlx::query_as("SELECT o.action,o.proposed_state FROM interfaces i JOIN operations o ON o.id=i.pending_operation WHERE i.interface_id=$1")
+        .bind(id).fetch_optional(&app.db).await?;
+    let Some((action, value)) = pending else {
+        return Ok(());
+    };
+    if action != "cells_link" {
+        return Ok(());
+    }
+    let proposed: Interface = serde_json::from_value(value)?;
+    let Some(binding) = proposed.cell_broker else {
+        return Err(Error::conflict(
+            "The pending Cell link requires operator reconciliation.",
+        ));
+    };
+    if new_generation <= binding.generation {
+        return Ok(());
+    }
+    reconcile_pending_cell_link(
+        app,
+        id,
+        &binding.cell_id,
+        &binding.callback_url,
+        binding.generation,
+    )
+    .await
+}
+
 #[cfg(test)]
 mod cell_broker_security_tests {
     use super::*;
@@ -701,7 +886,7 @@ async fn cells_link(
 ) -> Result<Json<Value>> {
     require_cells_link_service(app.config.cells_link_token.as_deref(), &headers)?;
     let a = actor(&app, &headers).await?;
-    let mut i = owned(&app, &id, &a).await?;
+    owned(&app, &id, &a).await?;
     if let Some(mut v) = replay(&app, &a, &headers, &id, "cells_link", &b).await? {
         v["cell_id"] = b["cell_id"].clone();
         v["callback_url"] = b["callback_url"].clone();
@@ -721,6 +906,8 @@ async fn cells_link(
         return Err(Error::invalid("Invalid Cell ID."));
     }
     http_url(callback, true).map_err(Error::invalid)?;
+    reconcile_older_pending_cell_link(&app, &id, generation).await?;
+    let mut i = owned(&app, &id, &a).await?;
     let next = silicon_interfaces_core::CellBroker {
         cell_id: cell_id.into(),
         callback_url: callback.into(),
@@ -788,6 +975,8 @@ pub(crate) async fn cells_unlink(
         .as_i64()
         .filter(|g| current.checked_add(1) == Some(*g))
         .ok_or_else(|| Error::invalid("The tombstone must advance the generation by one."))?;
+    reconcile_pending_cell_link(&app, &id, cell_id, callback, current).await?;
+    i = load(&app, &id).await?;
     let pending: bool = sqlx::query_scalar(
         "SELECT pending_operation IS NOT NULL FROM interfaces WHERE interface_id=$1",
     )
@@ -913,7 +1102,7 @@ pub async fn resume_operation(app: &App, a: &Account, id: &str, key: &str) -> Re
         ));
     }
     if let Some(saved) = row.get::<Option<String>, _>("response_cipher") {
-        let response = app.unseal(&saved)?;
+        let response = operation_response(app, &saved)?;
         tx.commit().await?;
         return Ok(response);
     }
