@@ -62,6 +62,9 @@ pub struct Interface {
     pub redirect_uris: Vec<String>,
     #[serde(default)]
     pub allowed_origins: Vec<String>,
+    /// The current Cell broker, maintained only by the Cell-link operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell_broker: Option<CellBroker>,
     #[serde(default = "object")]
     pub branding: Value,
     #[serde(default = "object")]
@@ -84,6 +87,33 @@ pub struct Interface {
     pub creators: Vec<Account>,
     #[serde(default)]
     pub releases: Vec<Release>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CellBroker {
+    pub cell_id: String,
+    pub callback_url: String,
+    pub generation: i64,
+    #[serde(default = "broker_active")]
+    pub active: bool,
+}
+fn broker_active() -> bool {
+    true
+}
+impl CellBroker {
+    pub fn succeeds(&self, previous: Option<&Self>) -> bool {
+        self.generation > 0
+            && match previous {
+                None => true,
+                Some(old) => {
+                    (self.generation > old.generation
+                        && (self.active
+                            || (self.cell_id == old.cell_id
+                                && self.callback_url == old.callback_url)))
+                        || (self.generation == old.generation && self == old)
+                }
+            }
+    }
 }
 fn object() -> Value {
     json!({})
@@ -334,6 +364,39 @@ impl Interface {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cell_broker_generation_cannot_be_rewound_or_reused_for_another_cell() {
+        let one = CellBroker {
+            cell_id: "one".into(),
+            callback_url: "https://one.example/interface-auth/callback".into(),
+            generation: 1,
+            active: true,
+        };
+        let two = CellBroker {
+            cell_id: "two".into(),
+            callback_url: "https://two.example/interface-auth/callback".into(),
+            generation: 2,
+            active: true,
+        };
+        assert!(one.succeeds(None));
+        assert!(one.succeeds(Some(&one)));
+        assert!(two.succeeds(Some(&one)));
+        assert!(!one.succeeds(Some(&two)));
+        let conflicting = CellBroker {
+            generation: 2,
+            ..one
+        };
+        assert!(!conflicting.succeeds(Some(&two)));
+        let tombstone = CellBroker {
+            cell_id: two.cell_id.clone(),
+            callback_url: two.callback_url.clone(),
+            generation: 3,
+            active: false,
+        };
+        assert!(tombstone.succeeds(Some(&two)));
+        assert!(tombstone.succeeds(Some(&tombstone)));
+        assert!(!two.succeeds(Some(&tombstone)));
+    }
     fn sample() -> Interface {
         serde_json::from_value(json!({"interface_id":"potato","name":"Potato","app_ids":["write"],"revision":1,"creators":[{"uuid":"a","id":"c:owner","display_name":"Owner"}]})).unwrap()
     }
@@ -357,10 +420,17 @@ mod tests {
         i.kind = Kind::Trusted;
         i.redirect_uris
             .push("https://example.com/private-callback".into());
+        i.cell_broker = Some(CellBroker {
+            cell_id: "private-cell".into(),
+            callback_url: "https://example.com/interface-auth/callback".into(),
+            generation: 1,
+            active: true,
+        });
         let public = i.public_view();
         assert!(public.get("kind").is_none());
         assert!(public.get("redirect_uris").is_none());
         assert!(public.get("app_ids").is_none());
+        assert!(public.get("cell_broker").is_none());
     }
     #[test]
     fn cannot_publish_a_platform_without_a_download() {

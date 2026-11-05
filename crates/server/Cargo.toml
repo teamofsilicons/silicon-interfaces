@@ -19,6 +19,7 @@ axum = { version = "0.8", features = ["macros"] }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "json", "uuid", "migrate", "macros", "tls-rustls-ring-native-roots"] }
 tower-http = { version = "0.7", features = ["trace", "cors", "limit", "fs"] }
 sha2 = "0.10"
+subtle = "2"
 aes-gcm = "0.10"
 base64 = "0.22"
 tracing = "0.1"

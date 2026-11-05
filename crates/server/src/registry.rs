@@ -16,6 +16,10 @@ pub fn routes() -> Router<App> {
         )
         .route("/v1/interfaces/{id}/releases", post(release))
         .route("/v1/interfaces/{id}/cells-link", post(cells_link))
+        .route(
+            "/v1/internal/cells/interfaces/{id}/unlink",
+            post(cells_unlink),
+        )
         .route("/v1/interfaces/{id}/resume", post(resume))
 }
 async fn me(State(app): State<App>, headers: HeaderMap) -> Result<Json<Value>> {
@@ -508,7 +512,10 @@ async fn complete_operation(
     create: bool,
     rotate: bool,
 ) -> Result<Value> {
-    let sync = json!({"interface_id":i.interface_id,"actor_uuid":a.uuid,"revision":i.revision,"name":i.name,"logo_url":i.logo_url,"kind":i.kind,"app_ids":i.app_ids,"redirect_uris":i.redirect_uris,"allowed_origins":i.allowed_origins,"branding":i.branding,"signin_config":i.signin_config,"app_descriptions":i.app_descriptions,"active":true,"rotate_secret":rotate});
+    let mut sync = json!({"interface_id":i.interface_id,"actor_uuid":a.uuid,"revision":i.revision,"name":i.name,"logo_url":i.logo_url,"kind":i.kind,"app_ids":i.app_ids,"redirect_uris":i.redirect_uris,"allowed_origins":i.allowed_origins,"cell_broker":i.cell_broker,"branding":i.branding,"signin_config":i.signin_config,"app_descriptions":i.app_descriptions,"active":true,"rotate_secret":rotate});
+    if action == "cells_unlink" {
+        sync["cell_broker_cleanup"] = json!(true);
+    }
     let remote = match internal(
         app,
         reqwest::Method::POST,
@@ -633,12 +640,66 @@ async fn lock_owned(
     Ok(current)
 }
 
+fn require_cells_link_service(configured: Option<&str>, headers: &HeaderMap) -> Result<()> {
+    use subtle::ConstantTimeEq;
+    let expected = configured.ok_or_else(Error::forbidden)?;
+    let supplied = headers
+        .get("x-cells-service-authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .filter(|v| !v.is_empty())
+        .ok_or_else(Error::forbidden)?;
+    let expected_hash = Sha256::digest(expected.as_bytes());
+    let supplied_hash = Sha256::digest(supplied.as_bytes());
+    if !bool::from(expected_hash[..].ct_eq(&supplied_hash[..])) {
+        return Err(Error::forbidden());
+    }
+    Ok(())
+}
+fn require_existing_origins(requested: &[String], allowed: &[String]) -> Result<()> {
+    if requested.iter().any(|origin| !allowed.contains(origin)) {
+        return Err(Error::conflict(
+            "The frontend origin is not currently allowed. Update Interface settings explicitly.",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod cell_broker_security_tests {
+    use super::*;
+    #[test]
+    fn linking_requires_the_dedicated_service_credential() {
+        let mut headers = HeaderMap::new();
+        assert!(require_cells_link_service(None, &headers).is_err());
+        assert!(require_cells_link_service(Some("expected-test-secret"), &headers).is_err());
+        headers.insert(
+            "x-cells-service-authorization",
+            "Bearer wrong".parse().unwrap(),
+        );
+        assert!(require_cells_link_service(Some("expected-test-secret"), &headers).is_err());
+        headers.insert(
+            "x-cells-service-authorization",
+            "Bearer expected-test-secret".parse().unwrap(),
+        );
+        assert!(require_cells_link_service(Some("expected-test-secret"), &headers).is_ok());
+        assert!(require_cells_link_service(None, &headers).is_err());
+    }
+    #[test]
+    fn relinking_cannot_restore_a_removed_origin() {
+        let requested = vec!["https://app.example".to_owned()];
+        assert!(require_existing_origins(&requested, &requested).is_ok());
+        assert!(require_existing_origins(&requested, &[]).is_err());
+    }
+}
+
 async fn cells_link(
     State(app): State<App>,
     Path(id): Path<String>,
     headers: HeaderMap,
     Json(b): Json<Value>,
 ) -> Result<Json<Value>> {
+    require_cells_link_service(app.config.cells_link_token.as_deref(), &headers)?;
     let a = actor(&app, &headers).await?;
     let mut i = owned(&app, &id, &a).await?;
     if let Some(mut v) = replay(&app, &a, &headers, &id, "cells_link", &b).await? {
@@ -648,6 +709,10 @@ async fn cells_link(
     }
     let cell_id = field(&b, "cell_id")?;
     let callback = field(&b, "callback_url")?;
+    let generation = b["generation"]
+        .as_i64()
+        .filter(|v| *v > 0)
+        .ok_or_else(|| Error::invalid("A positive Cell selection generation is required."))?;
     if cell_id.len() > 100
         || !cell_id
             .bytes()
@@ -656,22 +721,133 @@ async fn cells_link(
         return Err(Error::invalid("Invalid Cell ID."));
     }
     http_url(callback, true).map_err(Error::invalid)?;
+    let next = silicon_interfaces_core::CellBroker {
+        cell_id: cell_id.into(),
+        callback_url: callback.into(),
+        generation,
+        active: true,
+    };
+    if !next.succeeds(i.cell_broker.as_ref()) {
+        return Err(Error::conflict(
+            "This Cell selection is stale. Reload the current selection.",
+        ));
+    }
+    i.cell_broker = Some(next);
     let origins: Vec<String> =
         serde_json::from_value(b.get("allowed_origins").cloned().unwrap_or(json!([])))?;
     if !i.redirect_uris.iter().any(|u| u == callback) {
         i.redirect_uris.push(callback.into());
     }
-    for origin in origins {
-        if !i.allowed_origins.contains(&origin) {
-            i.allowed_origins.push(origin);
-        }
-    }
+    require_existing_origins(&origins, &i.allowed_origins)?;
     i.revision += 1;
     i.validate().map_err(Error::invalid)?;
     let mut response = mutate(&app, &a, &headers, &id, "cells_link", &b, i, false, false).await?;
     response["cell_id"] = json!(cell_id);
     response["callback_url"] = json!(callback);
     Ok(Json(response))
+}
+
+/// Service-only unlink. Exact binding CAS and retained generation prevent an
+/// old cleanup from disabling a newer Cell, even after an uncertain response.
+pub(crate) async fn cells_unlink(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(b): Json<Value>,
+) -> Result<Json<Value>> {
+    require_cells_link_service(app.config.cells_link_token.as_deref(), &headers)?;
+    let mut i = load(&app, &id).await?;
+    let actor = i.creators.first().cloned().ok_or_else(Error::forbidden)?;
+    if let Some(result) = replay(&app, &actor, &headers, &id, "cells_unlink", &b).await? {
+        let revision = result["interface"]["revision"]
+            .as_i64()
+            .filter(|r| *r > 0)
+            .ok_or_else(|| Error::invalid("The unlink receipt is invalid."))?;
+        return Ok(Json(json!({"status":"unlinked","revision":revision})));
+    }
+    if !b.as_object().is_some_and(|v| {
+        v.len() == 4
+            && [
+                "cell_id",
+                "callback_url",
+                "current_generation",
+                "tombstone_generation",
+            ]
+            .iter()
+            .all(|key| v.contains_key(*key))
+    }) {
+        return Err(Error::invalid("Expected the exact Cell unlink binding."));
+    }
+    let cell_id = field(&b, "cell_id")?;
+    let callback = field(&b, "callback_url")?;
+    let current = b["current_generation"]
+        .as_i64()
+        .filter(|g| *g > 0)
+        .ok_or_else(|| Error::invalid("A positive current generation is required."))?;
+    let tombstone = b["tombstone_generation"]
+        .as_i64()
+        .filter(|g| current.checked_add(1) == Some(*g))
+        .ok_or_else(|| Error::invalid("The tombstone must advance the generation by one."))?;
+    let pending: bool = sqlx::query_scalar(
+        "SELECT pending_operation IS NOT NULL FROM interfaces WHERE interface_id=$1",
+    )
+    .bind(&id)
+    .fetch_one(&app.db)
+    .await?;
+    if let Some(previous) = i.cell_broker.as_ref() {
+        if previous.generation > tombstone
+            || (!previous.active
+                && previous.generation == tombstone
+                && previous.cell_id == cell_id
+                && previous.callback_url == callback)
+        {
+            if pending {
+                return Err(Error::conflict("An interface update is still pending."));
+            }
+            let status = if previous.generation > tombstone {
+                "superseded"
+            } else {
+                "unlinked"
+            };
+            return Ok(Json(json!({"status":status,"revision":i.revision})));
+        }
+        if previous.cell_id != cell_id
+            || previous.callback_url != callback
+            || previous.generation != current
+            || !previous.active
+        {
+            return Err(Error::conflict(
+                "The Cell binding changed; do not unlink a newer selection.",
+            ));
+        }
+    }
+    i.cell_broker = Some(silicon_interfaces_core::CellBroker {
+        cell_id: cell_id.into(),
+        callback_url: callback.into(),
+        generation: tombstone,
+        active: false,
+    });
+    // The same selected callback is reserved for the Cell broker, never a frontend destination.
+    i.redirect_uris.retain(|uri| uri != callback);
+    i.revision += 1;
+    i.validate().map_err(Error::invalid)?;
+    let result = mutate(
+        &app,
+        &actor,
+        &headers,
+        &id,
+        "cells_unlink",
+        &b,
+        i,
+        false,
+        false,
+    )
+    .await?;
+    let revision = result["interface"]["revision"]
+        .as_i64()
+        .filter(|r| *r > 0)
+        .ok_or_else(|| Error::invalid("The unlink receipt is invalid."))?;
+    Ok(Json(json!({"status":"unlinked","revision":revision})))
 }
 
 async fn management_view(app: &App, i: &Interface, a: &Account) -> Result<Value> {

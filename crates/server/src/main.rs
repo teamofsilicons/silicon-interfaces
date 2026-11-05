@@ -35,6 +35,7 @@ struct App {
 struct Config {
     accounts_url: String,
     internal_token: String,
+    cells_link_token: Option<String>,
     public_url: String,
     data_dir: std::path::PathBuf,
     allow_local_urls: bool,
@@ -319,6 +320,9 @@ async fn main() -> anyhow::Result<()> {
     let config = Config {
         accounts_url: accounts_url.clone(),
         internal_token: std::env::var("ACCOUNTS_INTERNAL_TOKEN")?,
+        cells_link_token: std::env::var("INTERFACES_CELLS_LINK_TOKEN")
+            .ok()
+            .filter(|s| s.len() >= 32),
         public_url,
         data_dir: std::env::var("INTERFACES_DATA_DIR")
             .unwrap_or_else(|_| ".dev/data".into())

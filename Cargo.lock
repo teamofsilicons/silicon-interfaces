@@ -2581,6 +2581,7 @@ dependencies = [
  "silicon-accounts-client",
  "silicon-interfaces-core",
  "sqlx",
+ "subtle",
  "tokio",
  "tokio-util",
  "tower-http 0.7.1",
