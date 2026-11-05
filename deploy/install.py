@@ -17,6 +17,7 @@ import pwd
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import tarfile
 import tempfile
@@ -109,6 +110,32 @@ def configure_cells_link(values, secret, prior, allow_change=False):
     return result
 
 
+def acquire_operation_lock(path, inherited=None, *, owner=0):
+    """Acquire the exact lock file, optionally borrowing a caller-held FD."""
+    path = Path(path)
+    if inherited is not None and (not isinstance(inherited, int) or inherited < 3):
+        raise ValueError("Invalid inherited operation lock")
+    fd = inherited if inherited is not None else os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        entry = os.stat(path, follow_symlinks=False)
+        opened = os.fstat(fd)
+        if (not stat.S_ISREG(entry.st_mode) or not stat.S_ISREG(opened.st_mode)
+                or entry.st_uid != owner or opened.st_uid != owner
+                or stat.S_IMODE(entry.st_mode) != 0o600 or stat.S_IMODE(opened.st_mode) != 0o600
+                or entry.st_nlink != 1 or opened.st_nlink != 1
+                or (entry.st_dev, entry.st_ino) != (opened.st_dev, opened.st_ino)):
+            raise ValueError("Unexpected operation lock identity")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("Another backup or installation is running") from None
+        return fd
+    except Exception:
+        if inherited is None:
+            os.close(fd)
+        raise
+
+
 def atomic_write(path, value, mode=0o644):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -168,6 +195,7 @@ def main():
     parser.add_argument("--region", default="us-east-2")
     parser.add_argument("--initialize-empty", action="store_true", help="Explicitly initialize a brand-new registry; never use for recovery")
     parser.add_argument("--allow-cells-link-token-change", action="store_true", help="Permit a coordinated Cell link credential rotation")
+    parser.add_argument("--lock-fd", type=int, help="Borrow the already held operation lock from a reviewed launcher")
     args = parser.parse_args()
     if os.geteuid() != 0:
         parser.error("run as root")
@@ -180,11 +208,10 @@ def main():
     os.umask(0o077)
     lock_dir = Path("/run/silicon-interfaces")
     lock_dir.mkdir(mode=0o700, exist_ok=True)
-    lock_fd = os.open(lock_dir / "operation.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        raise RuntimeError("Another backup or installation is running") from None
+    parent = lock_dir.lstat()
+    if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != 0 or stat.S_IMODE(parent.st_mode) != 0o700:
+        raise RuntimeError("Unexpected operation lock directory")
+    lock_fd = acquire_operation_lock(lock_dir / "operation.lock", args.lock_fd)
     root = Path("/opt/silicon-interfaces")
     # User-data creates this directory private; the release contains no secrets
     # and must be traversable by the dedicated unprivileged service users.

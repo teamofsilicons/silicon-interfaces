@@ -96,6 +96,13 @@ catalog, authenticated Developer creation and signing in before calling the
 release live. Verify actual archive hashes and the running executable rather
 than relying on a health endpoint alone.
 
+A reviewed launcher may hold `/run/silicon-interfaces/operation.lock` through
+its final live-release check and pass that same open descriptor with `--lock-fd`.
+The installer validates the root-owned lock file's identity and permissions and
+rechecks its exclusive lock before doing any installation work. This avoids a
+gap between a launcher's check and the installer's lock acquisition. Without
+`--lock-fd`, the installer acquires the same lock itself.
+
 ## Backups and recovery
 
 The backup takes a PostgreSQL custom dump first, then copies immutable committed
