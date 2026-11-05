@@ -342,6 +342,81 @@ async fn newer_selection_recovers_only_older_pending_cell_link() {
         cleanup(app, task, admin, name).await;
     }
 }
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; run with INTERFACES_TEST_ADMIN_URL and --ignored"]
+async fn unlink_rejection_retains_exact_pending_operation_for_retry() {
+    let (app, mock, task, admin, name) = setup(0).await;
+    let actor = actor_fixture();
+    let callback = "https://one.cells.example/interface-auth/callback";
+    let mut initial = proposed(&actor);
+    initial.redirect_uris.push(callback.into());
+    initial.cell_broker = Some(CellBroker {
+        cell_id: "one".into(),
+        callback_url: callback.into(),
+        generation: 1,
+        active: true,
+    });
+    registry::mutate(
+        &app,
+        &actor,
+        &headers(),
+        &initial.interface_id,
+        "create",
+        &json!({"name":"fixture"}),
+        initial.clone(),
+        true,
+        false,
+    )
+    .await
+    .unwrap();
+    let mut unlink = HeaderMap::new();
+    unlink.insert("Idempotency-Key", "cleanup-rejection".parse().unwrap());
+    unlink.insert(
+        "x-cells-service-authorization",
+        "Bearer test-only-cells-link-token-32-bytes"
+            .parse()
+            .unwrap(),
+    );
+    let body = json!({"cell_id":"one","callback_url":callback,"current_generation":1,"tombstone_generation":2});
+    // The mock records the effect before returning 403, representing an
+    // uncertain earlier success followed by a rejected retry.
+    mock.failure.store(403, Ordering::SeqCst);
+    assert!(
+        registry::cells_unlink(
+            State(app.clone()),
+            Path(initial.interface_id.clone()),
+            unlink.clone(),
+            Json(body.clone())
+        )
+        .await
+        .is_err()
+    );
+    let pending: Uuid =
+        sqlx::query_scalar("SELECT pending_operation FROM interfaces WHERE interface_id=$1")
+            .bind(&initial.interface_id)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+    assert!(
+        mock.receipts
+            .lock()
+            .await
+            .contains_key(&pending.to_string())
+    );
+    let result = registry::cells_unlink(
+        State(app.clone()),
+        Path(initial.interface_id.clone()),
+        unlink,
+        Json(body),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(result["status"], "unlinked");
+    assert_eq!(mock.receipts.lock().await.len(), 2); // creation plus one unlink operation
+    cleanup(app, task, admin, name).await;
+}
 async fn cleanup(app: App, task: tokio::task::JoinHandle<()>, admin: PgPool, name: String) {
     task.abort();
     app.db.close().await;

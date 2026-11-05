@@ -542,7 +542,7 @@ async fn complete_operation(
     {
         Ok(v) => v,
         Err(e) => {
-            if action != "cells_link"
+            if !matches!(action, "cells_link" | "cells_unlink")
                 && matches!(e.status.as_u16(), 400 | 401 | 403 | 404 | 422)
                 && !e.code.starts_with("idempotency_")
             {
