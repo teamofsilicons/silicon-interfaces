@@ -91,6 +91,24 @@ def environment(values):
     return "".join(lines)
 
 
+def configure_cells_link(values, secret, prior, allow_change=False):
+    """Carry the dedicated Cell link credential without silently rotating it."""
+    token = secret.get("INTERFACES_CELLS_LINK_TOKEN")
+    previous = prior.get("INTERFACES_CELLS_LINK_TOKEN")
+    if token is not None and (
+        not isinstance(token, str)
+        or not re.fullmatch(r"[A-Za-z0-9_-]{32,512}", token)
+        or token in (secret.get("ACCOUNTS_INTERNAL_TOKEN"), secret.get("INTERFACES_SEAL_KEY"))
+    ):
+        raise ValueError("Invalid dedicated Cell link credential")
+    if previous is not None and token != previous and not allow_change:
+        raise ValueError("Cell link credential changed; use the coordinated rotation procedure")
+    result = dict(values)
+    if token is not None:
+        result["INTERFACES_CELLS_LINK_TOKEN"] = token
+    return result
+
+
 def atomic_write(path, value, mode=0o644):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -149,6 +167,7 @@ def main():
     parser.add_argument("--bucket", required=True)
     parser.add_argument("--region", default="us-east-2")
     parser.add_argument("--initialize-empty", action="store_true", help="Explicitly initialize a brand-new registry; never use for recovery")
+    parser.add_argument("--allow-cells-link-token-change", action="store_true", help="Permit a coordinated Cell link credential rotation")
     args = parser.parse_args()
     if os.geteuid() != 0:
         parser.error("run as root")
@@ -208,8 +227,8 @@ def main():
             raise ValueError("Upload quota must be at least 512 MiB and no more than one third of disk capacity")
         data = Path("/var/lib/silicon-interfaces/uploads")
         existing_env = Path("/etc/silicon-interfaces/api.env")
+        prior = {}
         if existing_env.exists():
-            prior = {}
             for line in existing_env.read_text().splitlines():
                 key, _, value = line.partition("=")
                 parsed = shlex.split(value)
@@ -217,6 +236,8 @@ def main():
                     prior[key] = parsed[0]
             if prior.get("INTERFACES_SEAL_KEY") != seal or prior.get("INTERFACES_DATABASE_URL") != database:
                 raise RuntimeError("Seal key or database changed; use an explicit recovery procedure")
+        # Validate before stopping any service or taking the pre-migration backup.
+        cells_link = configure_cells_link({}, secret, prior, args.allow_cells_link_token_change)
         run("cloud-init", "status", "--wait", stdout=subprocess.DEVNULL)
         for user in ("interfaces-api", "interfaces-web", "interfaces-caddy"):
             try:
@@ -265,6 +286,7 @@ def main():
             "INTERFACES_UPLOAD_CONCURRENCY": "4", "INTERFACES_UPLOAD_TIMEOUT_SECONDS": "900",
             "INTERFACES_DEVELOPER_PROXY_IP": developer_ip,
         }
+        values.update(cells_link)
         atomic_write(existing_env, environment(values), 0o600)
         for path in stage.rglob("*"):
             path.chmod(0o755 if path.is_dir() or path.parent.name == "bin" else 0o644)

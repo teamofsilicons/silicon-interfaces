@@ -2,6 +2,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import shlex
 import tarfile
 import tempfile
 import unittest
@@ -58,6 +59,34 @@ class InstallerTest(unittest.TestCase):
         self.assertEqual(install.environment({"TOKEN": 'a"b\\c'}), 'TOKEN="a\\"b\\\\c"\n')
         with self.assertRaises(ValueError):
             install.environment({"TOKEN": "one\ntwo"})
+
+    def test_cell_link_credential_reaches_runtime_and_cannot_silently_disappear(self):
+        token = "fixture_" + "a" * 40
+        secret = {"INTERFACES_CELLS_LINK_TOKEN": token,
+                  "ACCOUNTS_INTERNAL_TOKEN": "b" * 40, "INTERFACES_SEAL_KEY": "c" * 40}
+        values = install.configure_cells_link({"INTERFACES_BIND": "127.0.0.1:8670"}, secret, {})
+        env = dict(line.split("=", 1) for line in install.environment(values).splitlines())
+        self.assertEqual(shlex.split(env["INTERFACES_CELLS_LINK_TOKEN"]), [token])
+        self.assertEqual(install.configure_cells_link({}, secret, {"INTERFACES_CELLS_LINK_TOKEN": token}),
+                         {"INTERFACES_CELLS_LINK_TOKEN": token})
+        with self.assertRaises(ValueError):
+            install.configure_cells_link({}, {}, {"INTERFACES_CELLS_LINK_TOKEN": token})
+        with self.assertRaises(ValueError):
+            install.configure_cells_link({}, {"INTERFACES_CELLS_LINK_TOKEN": "d" * 40},
+                                         {"INTERFACES_CELLS_LINK_TOKEN": token})
+        self.assertEqual(install.configure_cells_link({}, {"INTERFACES_CELLS_LINK_TOKEN": "d" * 40},
+                                                      {"INTERFACES_CELLS_LINK_TOKEN": token}, True),
+                         {"INTERFACES_CELLS_LINK_TOKEN": "d" * 40})
+
+    def test_cell_link_credential_is_independent_and_well_formed(self):
+        self.assertEqual(install.configure_cells_link({"EXISTING": "value"}, {}, {}), {"EXISTING": "value"})
+        for token in ("x" * 31, "x" * 513, "a" * 35 + "\n", "has spaces" * 5, 123):
+            with self.subTest(token=token), self.assertRaises(ValueError):
+                install.configure_cells_link({}, {"INTERFACES_CELLS_LINK_TOKEN": token}, {})
+        for other in ("ACCOUNTS_INTERNAL_TOKEN", "INTERFACES_SEAL_KEY"):
+            with self.subTest(other=other), self.assertRaises(ValueError):
+                install.configure_cells_link({}, {"INTERFACES_CELLS_LINK_TOKEN": "x" * 40,
+                                                   other: "x" * 40}, {})
 
 
 if __name__ == "__main__":
