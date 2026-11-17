@@ -92,6 +92,7 @@ async fn organization_access(
 pub fn routes() -> Router<App> {
     Router::new()
         .route("/v1/me", get(me))
+        .route("/v1/organizations", get(organizations))
         .route("/v1/interfaces", get(list).post(create))
         .route("/v1/interfaces/availability/{id}", get(available))
         .route("/v1/interfaces/{id}", get(show).patch(update))
@@ -115,6 +116,16 @@ pub fn routes() -> Router<App> {
             post(cells_unlink),
         )
         .route("/v1/interfaces/{id}/resume", post(resume))
+}
+async fn organizations(
+    State(app): State<App>,
+    headers: HeaderMap,
+) -> Result<Json<silicon_publishing_policy::Context>> {
+    let a = actor(&app, &headers).await?;
+    if let Some(error) = a.publishing_error {
+        return Err(Error::new(503, "organizations_unavailable", error));
+    }
+    Ok(Json(a.publishing))
 }
 async fn me(State(app): State<App>, headers: HeaderMap) -> Result<Json<Value>> {
     let a = actor(&app, &headers).await?;
