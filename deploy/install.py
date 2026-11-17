@@ -351,8 +351,8 @@ def main():
         run("systemctl", "restart", "interfaces-api", "interfaces-web")
         wait_health("http://127.0.0.1:8670/health/ready")
         wait_health("http://127.0.0.1:8671/")
-        migrations = run("runuser", "-u", "postgres", "--", "psql", "-d", "silicon_interfaces", "-Atqc", "SELECT string_agg(version::text, ',' ORDER BY version) FROM _sqlx_migrations WHERE success AND version BETWEEN 1 AND 7", text=True, capture_output=True, env=postgres_env()).stdout.strip()
-        if migrations != "1,2,3,4,5,6,7":
+        migrations = run("runuser", "-u", "postgres", "--", "psql", "-d", "silicon_interfaces", "-Atqc", "SELECT string_agg(version::text, ',' ORDER BY version) FROM _sqlx_migrations WHERE success AND version BETWEEN 1 AND 8", text=True, capture_output=True, env=postgres_env()).stdout.strip()
+        if migrations != "1,2,3,4,5,6,7,8":
             raise RuntimeError("Required registry migrations were not applied")
         subprocess.run(["python3", str(release / "backup.py"), "--bucket", args.bucket, "--region", args.region, "--lock-fd", str(lock_fd)], check=True, pass_fds=(lock_fd,))
         run("systemctl", "enable", "interfaces-caddy", "interfaces-backup.timer")
