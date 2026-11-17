@@ -1,10 +1,104 @@
 use super::*;
+fn require_operation(i: &Interface, actor: &Account, action: &str) -> Result<()> {
+    let permission = match action {
+        "create" => Permission::Create,
+        "publish" | "unpublish" | "release" => Permission::Publish,
+        "rotate" | "rotate_secret" | "cells_link" | "organization_access" => Permission::Manage,
+        _ => Permission::Edit,
+    };
+    if let Some(org) = &i.organization_id {
+        if let Some(error) = &actor.publishing_error {
+            return Err(Error::new(503, "organizations_unavailable", error));
+        }
+        if !actor.publishing.allows(
+            org,
+            ResourceKind::Interfaces,
+            &i.organization_access,
+            permission,
+        ) {
+            return Err(Error::forbidden());
+        }
+    } else if !i.is_creator(&actor.uuid) {
+        return Err(Error::forbidden());
+    }
+    Ok(())
+}
+async fn organization_access(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>> {
+    let a = actor(&app, &headers).await?;
+    let mut i = owned(&app, &id, &a).await?;
+    require_operation(&i, &a, "organization_access")?;
+    let org = i
+        .organization_id
+        .as_deref()
+        .ok_or_else(|| Error::invalid("This interface has a personal publisher."))?;
+    if let Some(result) = replay(&app, &a, &headers, &id, "organization_access", &body).await? {
+        return Ok(Json(result));
+    }
+    check_revision(&i, &body)?;
+    let policy: ResourcePolicy = serde_json::from_value(body["access"].clone())?;
+    policy.validate().map_err(Error::invalid)?;
+    let base = app.config.organizations_url.as_deref().ok_or_else(|| {
+        Error::new(
+            503,
+            "organizations_unavailable",
+            "Organizations is not configured.",
+        )
+    })?;
+    let response = app
+        .http
+        .post(format!(
+            "{}/v1/integrations/{}/orgs/{org}/publishing-policy/validate",
+            base.trim_end_matches('/'),
+            a.app_audience
+        ))
+        .bearer_auth(bearer(&headers).unwrap_or_default())
+        .json(&policy)
+        .send()
+        .await
+        .map_err(|_| {
+            Error::new(
+                503,
+                "organizations_unavailable",
+                "Organizations could not validate these grants.",
+            )
+        })?;
+    if !response.status().is_success() {
+        return Err(Error::invalid(
+            "Choose current members and teams in the organization.",
+        ));
+    }
+    i.organization_access = policy;
+    i.revision += 1;
+    Ok(Json(
+        mutate(
+            &app,
+            &a,
+            &headers,
+            &id,
+            "organization_access",
+            &body,
+            i,
+            false,
+            false,
+        )
+        .await?,
+    ))
+}
 pub fn routes() -> Router<App> {
     Router::new()
         .route("/v1/me", get(me))
         .route("/v1/interfaces", get(list).post(create))
         .route("/v1/interfaces/availability/{id}", get(available))
         .route("/v1/interfaces/{id}", get(show).patch(update))
+        .route(
+            "/v1/interfaces/{id}/organization-access",
+            axum::routing::put(organization_access),
+        )
         .route("/v1/interfaces/{id}/readiness", get(readiness))
         .route("/v1/interfaces/{id}/publish", post(publish))
         .route("/v1/interfaces/{id}/unpublish", post(unpublish))
@@ -54,7 +148,7 @@ pub(crate) async fn list(
         let mut interfaces = Vec::new();
         for state in rows {
             let i: Interface = serde_json::from_value(state)?;
-            if i.is_creator(&a.uuid) {
+            if i.permits(&a, Permission::Read) {
                 interfaces.push(management_view(&app, &i, &a).await?);
             }
         }
@@ -63,10 +157,28 @@ pub(crate) async fn list(
     let limit = parse_page(&q, "limit", 50, 1, 100)?;
     let offset = parse_page(&q, "offset", 0, 0, 100_000)?;
     let search = q.get("q").map(|q| q.to_lowercase()).unwrap_or_default();
+    if headers.contains_key("authorization") {
+        let viewer = actor(&app, &headers).await?;
+        let rows:Vec<Value>=sqlx::query_scalar("SELECT state FROM interfaces WHERE state->>'published'='true' AND strpos(lower(concat_ws(' ',interface_id,state->>'name',state->>'description')),$1)>0 ORDER BY updated_at DESC,interface_id ASC").bind(&search).fetch_all(&app.db).await?;
+        let mut visible = Vec::new();
+        for state in rows {
+            let i: Interface = serde_json::from_value(state)?;
+            if i.visible(Some(&viewer))
+                && q.get("organization_id")
+                    .is_none_or(|org| i.organization_id.as_ref() == Some(org))
+            {
+                visible.push(i.public_view_filtered(app.config.allow_local_urls));
+            }
+        }
+        let has_more = visible.len() > (offset + limit) as usize;
+        return Ok(Json(
+            json!({"interfaces":visible.into_iter().skip(offset as usize).take(limit as usize).collect::<Vec<_>>(),"pagination":{"limit":limit,"offset":offset,"has_more":has_more}}),
+        ));
+    }
     // strpos treats % and _ as literal characters, as the former substring
     // implementation did. Limit+1 lets clients know there is another page
     // without an unbounded count query or exposing any draft state.
-    let rows: Vec<Value> = sqlx::query_scalar("SELECT state FROM interfaces WHERE state->>'published'='true' AND strpos(lower(concat_ws(' ', interface_id, state->>'name', state->>'description')), $1) > 0 ORDER BY updated_at DESC, interface_id ASC LIMIT $2 OFFSET $3")
+    let rows: Vec<Value> = sqlx::query_scalar("SELECT state FROM interfaces WHERE state->>'published'='true' AND COALESCE(state->>'visibility','public')='public' AND strpos(lower(concat_ws(' ', interface_id, state->>'name', state->>'description')), $1) > 0 ORDER BY updated_at DESC, interface_id ASC LIMIT $2 OFFSET $3")
         .bind(search).bind(limit + 1).bind(offset).fetch_all(&app.db).await?;
     let has_more = rows.len() > limit as usize;
     let mut interfaces = Vec::with_capacity(rows.len().min(limit as usize));
@@ -109,15 +221,19 @@ async fn show(
     headers: HeaderMap,
 ) -> Result<Json<Value>> {
     let i = load(&app, &id).await?;
-    if bearer(&headers).is_some() {
-        let a = actor(&app, &headers).await?;
-        if i.is_creator(&a.uuid) {
+    let viewer = if bearer(&headers).is_some() {
+        Some(actor(&app, &headers).await?)
+    } else {
+        None
+    };
+    if let Some(a) = &viewer {
+        if i.permits(&a, Permission::Read) {
             return Ok(Json(
                 json!({"interface":management_view(&app,&i,&a).await?}),
             ));
         }
     }
-    if !i.published {
+    if !i.visible(viewer.as_ref()) {
         return Err(Error::missing());
     }
     Ok(Json(
@@ -135,12 +251,49 @@ async fn create(
         .as_object_mut()
         .ok_or_else(|| Error::invalid("Expected an interface object."))?;
     for k in object.keys() {
-        if !["interface_id", "name", "logo_url", "kind", "app_ids"].contains(&k.as_str()) {
+        if ![
+            "interface_id",
+            "name",
+            "logo_url",
+            "kind",
+            "app_ids",
+            "organization_id",
+        ]
+        .contains(&k.as_str())
+        {
             return Err(Error::invalid(format!("{k} is not a creation field.")));
         }
     }
+    object.insert("created_by".into(), json!(a.uuid));
     object.insert("creators".into(), json!([a.clone()]));
     object.insert("revision".into(), json!(1));
+    if let Some(org) = object
+        .get("organization_id")
+        .filter(|v| !v.is_null())
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    {
+        if let Some(error) = &a.publishing_error {
+            return Err(Error::new(503, "organizations_unavailable", error));
+        }
+        if !a.publishing.allows(
+            &org,
+            ResourceKind::Interfaces,
+            &ResourcePolicy::default(),
+            Permission::Create,
+        ) {
+            return Err(Error::forbidden());
+        }
+        object.insert(
+            "organization_access".into(),
+            json!(ResourcePolicy::for_creator(&a.uuid)),
+        );
+        object.insert(
+            "organization_name".into(),
+            json!(a.publishing.organization(&org).map(|o| &o.name)),
+        );
+        object.insert("visibility".into(), json!("private"));
+    }
     let i: Interface = serde_json::from_value(input)?;
     i.validate().map_err(Error::invalid)?;
     i.validate_public_urls(app.config.allow_local_urls)
@@ -186,6 +339,7 @@ async fn update(
             "images",
             "platforms",
             "links",
+            "visibility",
         ]
         .contains(&k.as_str())
         {
@@ -196,6 +350,12 @@ async fn update(
         v[k] = value.clone();
     }
     let mut i: Interface = serde_json::from_value(v)?;
+    if !["public", "private"].contains(&i.visibility.as_str()) {
+        return Err(Error::invalid("Use public or private visibility."));
+    }
+    if i.visibility != old.visibility && !old.permits(&a, Permission::Manage) {
+        return Err(Error::forbidden());
+    }
     i.revision += 1;
     i.validate().map_err(Error::invalid)?;
     i.validate_public_urls(app.config.allow_local_urls)
@@ -342,7 +502,7 @@ async fn request_status(
     Json(mut b): Json<Value>,
 ) -> Result<Json<Value>> {
     let a = actor(&app, &headers).await?;
-    owned(&app, &id, &a).await?;
+    require_operation(&owned(&app, &id, &a).await?, &a, "organization_access")?;
     b.as_object_mut()
         .ok_or_else(|| Error::invalid("Expected a request object."))?
         .insert("actor_uuid".into(), json!(a.uuid));
@@ -457,6 +617,11 @@ pub async fn mutate(
     create: bool,
     rotate: bool,
 ) -> Result<Value> {
+    if create {
+        require_operation(&proposed, a, action)?;
+    } else {
+        require_operation(&load(app, id).await?, a, action)?;
+    }
     let key = request_key(headers)?;
     let hash = format!(
         "{:x}",
@@ -477,7 +642,7 @@ pub async fn mutate(
             ));
         }
         if let Some(saved) = old.get::<Option<String>, _>("response_cipher") {
-            lock_owned(&mut tx, id, a).await?;
+            require_operation(&lock_owned(&mut tx, id, a).await?, a, action)?;
             let response = operation_response(app, &saved)?;
             tx.commit().await?;
             return Ok(response);
@@ -494,9 +659,7 @@ pub async fn mutate(
         } else {
             let row=sqlx::query("SELECT state,revision,pending_operation FROM interfaces WHERE interface_id=$1 FOR UPDATE").bind(id).fetch_one(&mut *tx).await?;
             let current: Interface = serde_json::from_value(row.get("state"))?;
-            if !current.is_creator(&a.uuid) {
-                return Err(Error::forbidden());
-            }
+            require_operation(&current, a, action)?;
             if row.get::<i64, _>("revision") != proposed.revision - 1 {
                 return Err(Error::conflict(
                     "This interface changed. Reload before saving.",
@@ -530,6 +693,7 @@ async fn complete_operation(
     create: bool,
     rotate: bool,
 ) -> Result<Value> {
+    require_operation(&load(app, id).await?, a, action)?;
     let sync = sync_payload(&i, &a.uuid, action, rotate);
     let remote = match internal(
         app,
@@ -562,11 +726,13 @@ async fn complete_operation(
         }
     };
     let mut response = json!({"interface":i});
-    if let Some(secret) = remote.get("interface_secret") {
+    if let Some(secret) = remote.get("interface_secret")
+        && !(create && i.organization_id.is_some())
+    {
         response["interface_secret"] = secret.clone();
     }
     let mut tx = app.db.begin().await?;
-    lock_owned(&mut tx, id, a).await?;
+    require_operation(&lock_owned(&mut tx, id, a).await?, a, action)?;
     sqlx::query("SELECT id FROM operations WHERE id=$1 FOR UPDATE")
         .bind(op_id)
         .fetch_one(&mut *tx)
@@ -614,7 +780,7 @@ async fn replay(
         )?)
     );
     let mut tx = app.db.begin().await?;
-    lock_owned(&mut tx, id, a).await?;
+    require_operation(&lock_owned(&mut tx, id, a).await?, a, action)?;
     let row = sqlx::query(
         "SELECT request_hash,response_cipher FROM operations WHERE actor_uuid=$1 AND key=$2",
     )
@@ -650,7 +816,7 @@ async fn lock_owned(
             .await?
             .ok_or_else(Error::missing)?;
     let current: Interface = serde_json::from_value(state)?;
-    if !current.is_creator(&a.uuid) {
+    if !current.permits(a, Permission::Read) {
         return Err(Error::forbidden());
     }
     Ok(current)
@@ -1042,6 +1208,7 @@ pub(crate) async fn cells_unlink(
 async fn management_view(app: &App, i: &Interface, a: &Account) -> Result<Value> {
     let pending=sqlx::query("SELECT o.action,o.actor_uuid FROM interfaces i JOIN operations o ON i.pending_operation=o.id WHERE i.interface_id=$1").bind(&i.interface_id).fetch_optional(&app.db).await?;
     let mut v = serde_json::to_value(i)?;
+    v["permissions"] = json!({"read":i.permits(a,Permission::Read),"edit":i.permits(a,Permission::Edit),"publish":i.permits(a,Permission::Publish),"manage":i.permits(a,Permission::Manage)});
     v["pending_operation"]=pending.map(|r|json!({"action":r.get::<String,_>("action"),"can_resume":r.get::<String,_>("actor_uuid")==a.uuid})).unwrap_or(Value::Null);
     Ok(v)
 }
@@ -1062,7 +1229,7 @@ pub async fn resume_operation(app: &App, a: &Account, id: &str, key: &str) -> Re
         .bind(format!("resume:{}:{key}", a.uuid))
         .execute(&mut *tx)
         .await?;
-    lock_owned(&mut tx, id, a).await?;
+    let current = lock_owned(&mut tx, id, a).await?;
     let receipt = sqlx::query(
         "SELECT target_id,operation_id FROM operation_resumes WHERE actor_uuid=$1 AND key=$2",
     )
@@ -1101,6 +1268,7 @@ pub async fn resume_operation(app: &App, a: &Account, id: &str, key: &str) -> Re
             "The creator who started this save must resume it.",
         ));
     }
+    require_operation(&current, a, &row.get::<String, _>("action"))?;
     if let Some(saved) = row.get::<Option<String>, _>("response_cipher") {
         let response = operation_response(app, &saved)?;
         tx.commit().await?;

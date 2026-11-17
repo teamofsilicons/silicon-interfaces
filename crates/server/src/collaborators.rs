@@ -1,6 +1,7 @@
 use super::*;
 pub fn routes() -> Router<App> {
     Router::new()
+        .route("/v1/people", get(people))
         .route("/v1/interfaces/{id}/invites", get(list).post(invite))
         .route("/v1/invites/{id}/accept", post(accept))
         .route("/v1/invites/{id}/decline", post(decline))
@@ -31,7 +32,7 @@ async fn invite(
         let mut tx = app.db.begin().await?;
         lock_key(&mut tx, &a.uuid, &key).await?;
         let (i, _) = locked(&mut tx, &id).await?;
-        if !i.is_creator(&a.uuid) {
+        if !i.permits(&a, Permission::Manage) {
             return Err(Error::forbidden());
         }
         if let Some(response) = receipt(&mut tx, &a.uuid, &key, &hash).await? {
@@ -60,7 +61,7 @@ async fn invite(
     let mut tx = app.db.begin().await?;
     lock_key(&mut tx, &a.uuid, &key).await?;
     let (i, pending) = locked(&mut tx, &id).await?;
-    if !i.is_creator(&a.uuid) {
+    if !i.permits(&a, Permission::Manage) {
         return Err(Error::forbidden());
     }
     if let Some(response) = receipt(&mut tx, &a.uuid, &key, &hash).await? {
@@ -254,8 +255,18 @@ async fn answer(app: App, id: String, headers: HeaderMap, accept: bool) -> Resul
             "An interface save is pending. Try this invitation again after it finishes.",
         ));
     }
-    if accept && !i.is_creator(&a.uuid) {
-        i.creators.push(a.clone());
+    if accept && let Some(org) = &i.organization_id {
+        if a.publishing.organization(org).is_none() {
+            return Err(Error::forbidden());
+        }
+        i.organization_access
+            .grants
+            .extend(ResourcePolicy::for_creator(&a.uuid).grants);
+    }
+    if accept {
+        if !i.is_creator(&a.uuid) {
+            i.creators.push(a.clone());
+        }
         save(&mut tx, &mut i).await?;
     }
     sqlx::query("UPDATE invitations SET status=$2 WHERE id=$1")
@@ -300,23 +311,49 @@ async fn leave(
         return Ok(Json(response));
     }
     let (mut i, pending) = locked(&mut tx, &id).await?;
-    if !i.is_creator(&a.uuid) {
+    if !i.permits(&a, Permission::Read) {
         return Err(Error::forbidden());
     }
     registry::check_revision(&i, &b)?;
     if pending {
         return Err(Error::conflict("Finish the pending interface save first."));
     }
-    if i.creators.len() == 1 {
+    if i.organization_id.is_none() && i.creators.len() == 1 {
         return Err(Error::conflict(
             "Invite another creator and wait for them to accept before leaving.",
         ));
     }
     i.creators.retain(|c| c.uuid != a.uuid);
+    i.organization_access
+        .grants
+        .retain(|g| g.subject != Some(silicon_publishing_policy::Subject::Account(a.uuid.clone())));
     save(&mut tx, &mut i).await?;
     event(&mut tx, &id, &a.uuid, "creator_left", json!({})).await?;
     let response = json!({"left":true});
     save_receipt(&mut tx, &a.uuid, &key, &hash, &response).await?;
     tx.commit().await?;
     Ok(Json(response))
+}
+
+async fn people(State(app): State<App>, headers: HeaderMap) -> Result<Json<Value>> {
+    let a = actor(&app, &headers).await?;
+    // Count committed invitation events, not the current pending invitation row.
+    // Idempotency receipts do not append events, so retries never inflate ranking.
+    let rows=sqlx::query("SELECT CASE WHEN actor_uuid=$1 THEN detail->>'target_uuid' ELSE actor_uuid END peer,count(*) FILTER(WHERE actor_uuid=$1)::bigint sent,count(*) FILTER(WHERE detail->>'target_uuid'=$1)::bigint received,max(created_at)::text last_invited_at FROM events WHERE action='creator_invited' AND (actor_uuid=$1 OR detail->>'target_uuid'=$1) AND detail->>'target_uuid' IS NOT NULL GROUP BY peer ORDER BY 2*count(*) FILTER(WHERE actor_uuid=$1)+count(*) FILTER(WHERE detail->>'target_uuid'=$1) DESC,max(created_at) DESC LIMIT 1000").bind(&a.uuid).fetch_all(&app.db).await?;
+    let mut items = Vec::new();
+    for row in rows {
+        let peer: String = row.get("peer");
+        if peer == a.uuid {
+            continue;
+        }
+        let profile: Option<Value> = sqlx::query_scalar(
+            "SELECT target FROM invitations WHERE target_uuid=$1 ORDER BY created_at DESC LIMIT 1",
+        )
+        .bind(&peer)
+        .fetch_optional(&app.db)
+        .await?;
+        let profile=match profile {Some(p)=>p,None=>sqlx::query_scalar::<_,Value>("SELECT c FROM interfaces i CROSS JOIN LATERAL jsonb_array_elements(i.state->'creators') c WHERE c->>'uuid'=$1 LIMIT 1").bind(&peer).fetch_optional(&app.db).await?.unwrap_or(json!({}))};
+        items.push(json!({"uuid":peer,"id":profile["id"],"display_name":profile["display_name"],"pfp_url":profile["pfp_url"],"sent":row.get::<i64,_>("sent"),"received":row.get::<i64,_>("received"),"last_invited_at":row.get::<String,_>("last_invited_at")}));
+    }
+    Ok(Json(json!({"items":items})))
 }

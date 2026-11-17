@@ -2560,6 +2560,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "silicon-publishing-policy",
  "url",
 ]
 
@@ -2580,6 +2581,7 @@ dependencies = [
  "sha2 0.10.9",
  "silicon-accounts-client",
  "silicon-interfaces-core",
+ "silicon-publishing-policy",
  "sqlx",
  "subtle",
  "tokio",
@@ -2589,6 +2591,15 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "silicon-publishing-policy"
+version = "0.1.0"
+dependencies = [
+ "reqwest",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

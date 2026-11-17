@@ -72,3 +72,7 @@ An Accounts test invocation initially used the wrong default PostgreSQL port; re
 - Real production OAuth provider sign-in and package publication have not been exercised by the local acceptance checks above. Production infrastructure, DNS/TLS and migrations were verified as recorded in the activation record.
 
 Package publication, real external-provider acceptance and the disabled production Cell integration remain separate from the local evidence above.
+
+## Organization publishers
+
+Create accepts `organization_id`. `GET /v1/organizations` returns current context; `GET /v1/people` returns invitation counts. An organization creator gets Read/Edit, with no secret returned on creation. Publish/release requires Publish; credentials, collaborators, verification requests, Cell links and organization access require Manage. `PUT /v1/interfaces/{id}/organization-access` accepts `{revision, access}`. `visibility` is public or private; private published listings and uploads use the organization resource audience. Anonymous catalog results remain public-only. Authenticated catalog results include authorized private publications. Organization ownership survives creator departure, and operation replays recheck current grants. The generic Rust client/CLI request method exposes these routes. See the Apps organization-publishing guide for the shared policy JSON.

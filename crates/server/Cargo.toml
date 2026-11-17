@@ -7,6 +7,7 @@ license.workspace = true
 name = "interfaces-api"
 path = "src/main.rs"
 [dependencies]
+silicon-publishing-policy = { path = "../../vendor/silicon-publishing-policy" }
 silicon-interfaces-core.workspace = true
 silicon-accounts-client.workspace = true
 serde.workspace = true
