@@ -42,22 +42,49 @@ async fn invite(
         tx.commit().await?;
     }
     let target = field(&b, "target")?;
-    if !target.starts_with("c:") && !target.starts_with("si:") && Uuid::parse_str(target).is_err() {
-        return Err(Error::invalid(
-            "Invite a Carbon or Silicon using their c:id, si:id or account UUID.",
-        ));
-    }
-    let encoded = url::form_urlencoded::byte_serialize(target.as_bytes()).collect::<String>();
-    let account: Account = serde_json::from_value(
-        internal(
-            &app,
-            reqwest::Method::GET,
-            &format!("/accounts/{encoded}"),
-            None,
-            None,
+    let (target_id, profile) = if let Some(org) = target.strip_prefix("org:") {
+        let base = app.config.organizations_url.as_deref().ok_or_else(|| {
+            Error::new(
+                503,
+                "organizations_unavailable",
+                "Organizations is unavailable.",
+            )
+        })?;
+        let publisher = silicon_publishing_policy::lookup_publisher(
+            base,
+            &a.app_audience,
+            bearer(&headers).unwrap_or_default(),
+            org,
         )
-        .await?,
-    )?;
+        .await
+        .map_err(|e| Error::new(503, "organizations_unavailable", e))?
+        .ok_or_else(|| Error::invalid("Choose an existing organization ID."))?;
+        (
+            target.to_owned(),
+            json!({"organization_id":publisher.org_id,"id":target,"display_name":publisher.name}),
+        )
+    } else {
+        if !target.starts_with("c:")
+            && !target.starts_with("si:")
+            && Uuid::parse_str(target).is_err()
+        {
+            return Err(Error::invalid(
+                "Enter a Carbon, Silicon or organization ID.",
+            ));
+        }
+        let encoded = url::form_urlencoded::byte_serialize(target.as_bytes()).collect::<String>();
+        let account: Account = serde_json::from_value(
+            internal(
+                &app,
+                reqwest::Method::GET,
+                &format!("/accounts/{encoded}"),
+                None,
+                None,
+            )
+            .await?,
+        )?;
+        (account.uuid.clone(), serde_json::to_value(account)?)
+    };
     let mut tx = app.db.begin().await?;
     lock_key(&mut tx, &a.uuid, &key).await?;
     let (i, pending) = locked(&mut tx, &id).await?;
@@ -71,20 +98,25 @@ async fn invite(
     if pending {
         return Err(Error::conflict("Finish the pending interface save first."));
     }
-    if i.is_creator(&account.uuid) {
+    if i.is_creator(&target_id)
+        || target_id.strip_prefix("org:").is_some_and(|org| {
+            i.organization_id.as_deref() == Some(org)
+                || i.author_organizations.iter().any(|o| o == org)
+        })
+    {
         return Err(Error::conflict("This account is already a creator."));
     }
-    let invite_id:Uuid=sqlx::query_scalar("INSERT INTO invitations(id,interface_id,inviter_uuid,target_uuid,target) VALUES($1,$2,$3,$4,$5) ON CONFLICT(interface_id,target_uuid) DO UPDATE SET status='pending',inviter_uuid=EXCLUDED.inviter_uuid,target=EXCLUDED.target RETURNING id").bind(Uuid::new_v4()).bind(&id).bind(&a.uuid).bind(&account.uuid).bind(serde_json::to_value(&account)?).fetch_one(&mut *tx).await?;
+    let invite_id:Uuid=sqlx::query_scalar("INSERT INTO invitations(id,interface_id,inviter_uuid,target_uuid,target) VALUES($1,$2,$3,$4,$5) ON CONFLICT(interface_id,target_uuid) DO UPDATE SET id=EXCLUDED.id,status='pending',inviter_uuid=EXCLUDED.inviter_uuid,target=EXCLUDED.target,created_at=now() WHERE invitations.status <> 'pending' RETURNING id").bind(Uuid::new_v4()).bind(&id).bind(&a.uuid).bind(&target_id).bind(&profile).fetch_optional(&mut *tx).await?.ok_or_else(||Error::conflict("An invitation is already pending."))?;
     event(
         &mut tx,
         &id,
         &a.uuid,
         "creator_invited",
-        json!({"invite_id":invite_id,"target_uuid":account.uuid}),
+        json!({"invite_id":invite_id,"target_uuid":target_id}),
     )
     .await?;
     let response =
-        json!({"invite":{"id":invite_id,"interface_id":id,"target":account,"status":"pending"}});
+        json!({"invite":{"id":invite_id,"interface_id":id,"target":profile,"status":"pending"}});
     save_receipt(&mut tx, &a.uuid, &key, &hash, &response).await?;
     tx.commit().await?;
     Ok(Json(response))
@@ -214,10 +246,6 @@ async fn answer(app: App, id: String, headers: HeaderMap, accept: bool) -> Resul
     let invite_id = Uuid::parse_str(&id).map_err(|_| Error::missing())?;
     let mut tx = app.db.begin().await?;
     lock_key(&mut tx, &a.uuid, &key).await?;
-    if let Some(response) = receipt(&mut tx, &a.uuid, &key, &hash).await? {
-        tx.commit().await?;
-        return Ok(Json(response));
-    }
     let interface_id: String =
         sqlx::query_scalar("SELECT interface_id FROM invitations WHERE id=$1")
             .bind(invite_id)
@@ -232,8 +260,20 @@ async fn answer(app: App, id: String, headers: HeaderMap, accept: bool) -> Resul
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(Error::missing)?;
-    if row.get::<String, _>("target_uuid") != a.uuid {
+    let target_id: String = row.get("target_uuid");
+    let organization = target_id.strip_prefix("org:");
+    if !organization.map_or_else(
+        || target_id == a.uuid,
+        |org| a.publishing.can_answer(org, ResourceKind::Interfaces),
+    ) {
         return Err(Error::forbidden());
+    }
+    if i.deleted_at.is_some() {
+        return Err(Error::missing());
+    }
+    if let Some(response) = receipt(&mut tx, &a.uuid, &key, &hash).await? {
+        tx.commit().await?;
+        return Ok(Json(response));
     }
     let status = row.get::<String, _>("status");
     let desired = if accept { "accepted" } else { "declined" };
@@ -255,7 +295,10 @@ async fn answer(app: App, id: String, headers: HeaderMap, accept: bool) -> Resul
             "An interface save is pending. Try this invitation again after it finishes.",
         ));
     }
-    if accept && let Some(org) = &i.organization_id {
+    if accept
+        && organization.is_none()
+        && let Some(org) = &i.organization_id
+    {
         if a.publishing.organization(org).is_none() {
             return Err(Error::forbidden());
         }
@@ -264,7 +307,11 @@ async fn answer(app: App, id: String, headers: HeaderMap, accept: bool) -> Resul
             .extend(ResourcePolicy::for_creator(&a.uuid).grants);
     }
     if accept {
-        if !i.is_creator(&a.uuid) {
+        if let Some(org) = organization {
+            if !i.author_organizations.iter().any(|o| o == org) {
+                i.author_organizations.push(org.to_owned());
+            }
+        } else if !i.is_creator(&a.uuid) {
             i.creators.push(a.clone());
         }
         save(&mut tx, &mut i).await?;
@@ -311,7 +358,7 @@ async fn leave(
         return Ok(Json(response));
     }
     let (mut i, pending) = locked(&mut tx, &id).await?;
-    if !i.permits(&a, Permission::Read) {
+    if !i.is_creator(&a.uuid) || !i.permits(&a, Permission::Read) {
         return Err(Error::forbidden());
     }
     registry::check_revision(&i, &b)?;
@@ -339,7 +386,7 @@ async fn people(State(app): State<App>, headers: HeaderMap) -> Result<Json<Value
     let a = actor(&app, &headers).await?;
     // Count committed invitation events, not the current pending invitation row.
     // Idempotency receipts do not append events, so retries never inflate ranking.
-    let rows=sqlx::query("SELECT CASE WHEN actor_uuid=$1 THEN detail->>'target_uuid' ELSE actor_uuid END peer,count(*) FILTER(WHERE actor_uuid=$1)::bigint sent,count(*) FILTER(WHERE detail->>'target_uuid'=$1)::bigint received,max(created_at)::text last_invited_at FROM events WHERE action='creator_invited' AND (actor_uuid=$1 OR detail->>'target_uuid'=$1) AND detail->>'target_uuid' IS NOT NULL GROUP BY peer ORDER BY 2*count(*) FILTER(WHERE actor_uuid=$1)+count(*) FILTER(WHERE detail->>'target_uuid'=$1) DESC,max(created_at) DESC LIMIT 1000").bind(&a.uuid).fetch_all(&app.db).await?;
+    let rows=sqlx::query("SELECT CASE WHEN actor_uuid=$1 THEN detail->>'target_uuid' ELSE actor_uuid END peer,count(*) FILTER(WHERE actor_uuid=$1)::bigint sent,count(*) FILTER(WHERE detail->>'target_uuid'=$1)::bigint received,max(created_at)::text last_invited_at FROM events WHERE action='creator_invited' AND (actor_uuid=$1 OR detail->>'target_uuid'=$1) AND detail->>'target_uuid' IS NOT NULL AND detail->>'target_uuid' NOT LIKE 'org:%' GROUP BY peer ORDER BY 2*count(*) FILTER(WHERE actor_uuid=$1)+count(*) FILTER(WHERE detail->>'target_uuid'=$1) DESC,max(created_at) DESC LIMIT 1000").bind(&a.uuid).fetch_all(&app.db).await?;
     let mut items = Vec::new();
     for row in rows {
         let peer: String = row.get("peer");

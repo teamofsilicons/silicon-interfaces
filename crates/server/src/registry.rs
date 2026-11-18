@@ -1,24 +1,37 @@
 use super::*;
+const CELL_CLEANUP_AUDIENCE: &str = "internal-cells-unlink";
+
 fn require_operation(i: &Interface, actor: &Account, action: &str) -> Result<()> {
+    if action == "cells_unlink" {
+        // Only the authenticated Cells bridge sets this identity. Its exact binding is checked by both services.
+        return if actor.app_audience == CELL_CLEANUP_AUDIENCE {
+            Ok(())
+        } else {
+            Err(Error::forbidden())
+        };
+    }
     let permission = match action {
         "create" => Permission::Create,
         "publish" | "unpublish" | "release" => Permission::Publish,
-        "rotate" | "rotate_secret" | "cells_link" | "organization_access" => Permission::Manage,
+        "delete"
+        | "restore"
+        | "remove_organization"
+        | "rotate"
+        | "rotate_secret"
+        | "cells_link"
+        | "organization_access" => Permission::Manage,
         _ => Permission::Edit,
     };
-    if let Some(org) = &i.organization_id {
-        if let Some(error) = &actor.publishing_error {
+    let lifecycle = matches!(action, "delete" | "restore");
+    if i.deleted_at.is_some() && !lifecycle {
+        return Err(Error::missing());
+    }
+    if !i.has_permission(actor, permission) {
+        if let Some(error) = &actor.publishing_error
+            && (i.organization_id.is_some() || !i.author_organizations.is_empty())
+        {
             return Err(Error::new(503, "organizations_unavailable", error));
         }
-        if !actor.publishing.allows(
-            org,
-            ResourceKind::Interfaces,
-            &i.organization_access,
-            permission,
-        ) {
-            return Err(Error::forbidden());
-        }
-    } else if !i.is_creator(&actor.uuid) {
         return Err(Error::forbidden());
     }
     Ok(())
@@ -95,7 +108,15 @@ pub fn routes() -> Router<App> {
         .route("/v1/organizations", get(organizations))
         .route("/v1/interfaces", get(list).post(create))
         .route("/v1/interfaces/availability/{id}", get(available))
-        .route("/v1/interfaces/{id}", get(show).patch(update))
+        .route(
+            "/v1/interfaces/{id}",
+            get(show).patch(update).delete(delete_interface),
+        )
+        .route("/v1/interfaces/{id}/restore", post(restore_interface))
+        .route(
+            "/v1/interfaces/{id}/organization-authors/{org}",
+            axum::routing::delete(remove_organization),
+        )
         .route(
             "/v1/interfaces/{id}/organization-access",
             axum::routing::put(organization_access),
@@ -137,7 +158,7 @@ async fn me(State(app): State<App>, headers: HeaderMap) -> Result<Json<Value>> {
         None,
     )
     .await?;
-    let rows=sqlx::query("SELECT inv.id,inv.interface_id,i.state->>'name' AS interface_name,inv.inviter_uuid,inv.target_uuid,inv.status,inv.created_at::text FROM invitations inv JOIN interfaces i USING(interface_id) WHERE inv.target_uuid=$1 AND inv.status='pending' ORDER BY inv.created_at DESC").bind(&a.uuid).fetch_all(&app.db).await?;
+    let rows=sqlx::query("SELECT inv.id,inv.interface_id,i.state->>'name' AS interface_name,inv.inviter_uuid,inv.target_uuid,inv.status,inv.created_at::text FROM invitations inv JOIN interfaces i USING(interface_id) WHERE (inv.target_uuid=$1 OR inv.target_uuid=ANY($2)) AND i.state->>'deleted_at' IS NULL AND inv.status='pending' ORDER BY inv.created_at DESC").bind(&a.uuid).bind(a.publishing.invitation_targets(ResourceKind::Interfaces)).fetch_all(&app.db).await?;
     let invites=rows.iter().map(|r|json!({"id":r.get::<Uuid,_>("id"),"interface_id":r.get::<String,_>("interface_id"),"interface_name":r.get::<String,_>("interface_name"),"inviter_uuid":r.get::<String,_>("inviter_uuid"),"target_uuid":r.get::<String,_>("target_uuid"),"status":r.get::<String,_>("status"),"created_at":r.get::<String,_>("created_at")})).collect::<Vec<_>>();
     Ok(Json(
         json!({"account":a,"eligibility":eligibility,"invites":invites}),
@@ -156,10 +177,17 @@ pub(crate) async fn list(
         )
         .fetch_all(&app.db)
         .await?;
+        let deleted = q.get("deleted").is_some_and(|v| v == "true");
         let mut interfaces = Vec::new();
         for state in rows {
             let i: Interface = serde_json::from_value(state)?;
-            if i.permits(&a, Permission::Read) {
+            if deleted {
+                if let Some(at) = i.deleted_at
+                    && i.has_permission(&a, Permission::Manage)
+                {
+                    interfaces.push(json!({"interface_id":i.interface_id,"name":i.name,"revision":i.revision,"deleted_at":at,"restore_until":at+RECOVERY_SECONDS}));
+                }
+            } else if i.permits(&a, Permission::Read) {
                 interfaces.push(management_view(&app, &i, &a).await?);
             }
         }
@@ -170,7 +198,7 @@ pub(crate) async fn list(
     let search = q.get("q").map(|q| q.to_lowercase()).unwrap_or_default();
     if headers.contains_key("authorization") {
         let viewer = actor(&app, &headers).await?;
-        let rows:Vec<Value>=sqlx::query_scalar("SELECT state FROM interfaces WHERE state->>'published'='true' AND strpos(lower(concat_ws(' ',interface_id,state->>'name',state->>'description')),$1)>0 ORDER BY updated_at DESC,interface_id ASC").bind(&search).fetch_all(&app.db).await?;
+        let rows:Vec<Value>=sqlx::query_scalar("SELECT state FROM interfaces WHERE state->>'deleted_at' IS NULL AND state->>'published'='true' AND strpos(lower(concat_ws(' ',interface_id,state->>'name',state->>'description')),$1)>0 ORDER BY updated_at DESC,interface_id ASC").bind(&search).fetch_all(&app.db).await?;
         let mut visible = Vec::new();
         for state in rows {
             let i: Interface = serde_json::from_value(state)?;
@@ -189,7 +217,7 @@ pub(crate) async fn list(
     // strpos treats % and _ as literal characters, as the former substring
     // implementation did. Limit+1 lets clients know there is another page
     // without an unbounded count query or exposing any draft state.
-    let rows: Vec<Value> = sqlx::query_scalar("SELECT state FROM interfaces WHERE state->>'published'='true' AND COALESCE(state->>'visibility','public')='public' AND strpos(lower(concat_ws(' ', interface_id, state->>'name', state->>'description')), $1) > 0 ORDER BY updated_at DESC, interface_id ASC LIMIT $2 OFFSET $3")
+    let rows: Vec<Value> = sqlx::query_scalar("SELECT state FROM interfaces WHERE state->>'deleted_at' IS NULL AND state->>'published'='true' AND COALESCE(state->>'visibility','public')='public' AND strpos(lower(concat_ws(' ', interface_id, state->>'name', state->>'description')), $1) > 0 ORDER BY updated_at DESC, interface_id ASC LIMIT $2 OFFSET $3")
         .bind(search).bind(limit + 1).bind(offset).fetch_all(&app.db).await?;
     let has_more = rows.len() > limit as usize;
     let mut interfaces = Vec::with_capacity(rows.len().min(limit as usize));
@@ -258,6 +286,14 @@ async fn create(
 ) -> Result<Json<Value>> {
     let a = actor(&app, &headers).await?;
     let mut input = body.clone();
+    if input.get("organization_id").is_none()
+        && let Some(org) = a
+            .publishing
+            .default_publisher(&a.id)
+            .map_err(Error::invalid)?
+    {
+        input["organization_id"] = json!(org);
+    }
     let object = input
         .as_object_mut()
         .ok_or_else(|| Error::invalid("Expected an interface object."))?;
@@ -396,6 +432,105 @@ async fn readiness(
     let missing = i.readiness();
     Ok(Json(json!({"ready":missing.is_empty(),"missing":missing})))
 }
+const RECOVERY_SECONDS: i64 = 30 * 24 * 60 * 60;
+
+async fn delete_interface(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>> {
+    if body["interface_id"].as_str() != Some(&id) {
+        return Err(Error::invalid(
+            "Type the exact interface ID to confirm deletion.",
+        ));
+    }
+    lifecycle(&app, &id, &headers, &body, "delete").await
+}
+
+async fn restore_interface(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>> {
+    lifecycle(&app, &id, &headers, &body, "restore").await
+}
+
+async fn lifecycle(
+    app: &App,
+    id: &str,
+    headers: &HeaderMap,
+    body: &Value,
+    action: &str,
+) -> Result<Json<Value>> {
+    let actor = actor(app, headers).await?;
+    let mut interface = load(app, id).await?;
+    require_operation(&interface, &actor, action)?;
+    if let Some(result) = replay(app, &actor, headers, id, action, body).await? {
+        return Ok(Json(result));
+    }
+    check_revision(&interface, body)?;
+    let now = chrono::Utc::now().timestamp();
+    interface.deleted_at = match (action, interface.deleted_at) {
+        ("delete", None) => Some(now),
+        ("restore", Some(at)) if now < at + RECOVERY_SECONDS => None,
+        ("restore", Some(_)) => {
+            return Err(Error::conflict("The 30-day recovery period has ended."));
+        }
+        _ => {
+            return Err(Error::conflict(
+                "This interface has already changed. Refresh its status.",
+            ));
+        }
+    };
+    interface.revision += 1;
+    Ok(Json(
+        mutate(
+            app, &actor, headers, id, action, body, interface, false, false,
+        )
+        .await?,
+    ))
+}
+
+async fn remove_organization(
+    State(app): State<App>,
+    Path((id, org)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>> {
+    let actor = actor(&app, &headers).await?;
+    let mut i = owned(&app, &id, &actor).await?;
+    let request = json!({"revision":body["revision"],"organization_id":org});
+    if let Some(response) =
+        replay(&app, &actor, &headers, &id, "remove_organization", &request).await?
+    {
+        return Ok(Json(response));
+    }
+    check_revision(&i, &request)?;
+    let index = i
+        .author_organizations
+        .iter()
+        .position(|o| o == &org)
+        .ok_or_else(Error::missing)?;
+    i.author_organizations.remove(index);
+    i.revision += 1;
+    Ok(Json(
+        mutate(
+            &app,
+            &actor,
+            &headers,
+            &id,
+            "remove_organization",
+            &request,
+            i,
+            false,
+            false,
+        )
+        .await?,
+    ))
+}
+
 async fn publish(
     State(app): State<App>,
     Path(id): Path<String>,
@@ -597,7 +732,7 @@ async fn release(
     ))
 }
 fn sync_payload(i: &Interface, actor: &str, action: &str, rotate: bool) -> Value {
-    let mut sync = json!({"interface_id":i.interface_id,"actor_uuid":actor,"revision":i.revision,"name":i.name,"logo_url":i.logo_url,"kind":i.kind,"app_ids":i.app_ids,"redirect_uris":i.redirect_uris,"allowed_origins":i.allowed_origins,"cell_broker":i.cell_broker,"branding":i.branding,"signin_config":i.signin_config,"app_descriptions":i.app_descriptions,"active":true,"rotate_secret":rotate});
+    let mut sync = json!({"interface_id":i.interface_id,"actor_uuid":actor,"revision":i.revision,"name":i.name,"logo_url":i.logo_url,"kind":i.kind,"app_ids":i.app_ids,"redirect_uris":i.redirect_uris,"allowed_origins":i.allowed_origins,"cell_broker":i.cell_broker,"branding":i.branding,"signin_config":i.signin_config,"app_descriptions":i.app_descriptions,"active":i.deleted_at.is_none(),"rotate_secret":rotate});
     if action == "cells_unlink" {
         sync["cell_broker_cleanup"] = json!(true);
     }
@@ -759,6 +894,14 @@ async fn complete_operation(
         return Ok(response);
     }
     sqlx::query("UPDATE interfaces SET state=$2,revision=$3,pending_operation=NULL,updated_at=now() WHERE interface_id=$1 AND pending_operation=$4").bind(id).bind(serde_json::to_value(&i)?).bind(i.revision).bind(op_id).execute(&mut *tx).await?;
+    if action == "delete" {
+        sqlx::query(
+            "UPDATE invitations SET status='cancelled' WHERE interface_id=$1 AND status='pending'",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    }
     sqlx::query("INSERT INTO events(interface_id,actor_uuid,action,detail) VALUES($1,$2,$3,$4)")
         .bind(id)
         .bind(&a.uuid)
@@ -827,7 +970,10 @@ async fn lock_owned(
             .await?
             .ok_or_else(Error::missing)?;
     let current: Interface = serde_json::from_value(state)?;
-    if !current.permits(a, Permission::Read) {
+    if a.app_audience != CELL_CLEANUP_AUDIENCE
+        && !current.permits(a, Permission::Read)
+        && !(current.deleted_at.is_some() && current.has_permission(a, Permission::Manage))
+    {
         return Err(Error::forbidden());
     }
     Ok(current)
@@ -1121,7 +1267,20 @@ pub(crate) async fn cells_unlink(
 ) -> Result<Json<Value>> {
     require_cells_link_service(app.config.cells_link_token.as_deref(), &headers)?;
     let mut i = load(&app, &id).await?;
-    let actor = i.creators.first().cloned().ok_or_else(Error::forbidden)?;
+    let actor_uuid = i
+        .created_by
+        .as_deref()
+        .or_else(|| i.creators.first().map(|a| a.uuid.as_str()))
+        .ok_or_else(Error::forbidden)?;
+    let actor = Account {
+        uuid: actor_uuid.to_owned(),
+        id: "silicon-cells".into(),
+        display_name: "Silicon Cells".into(),
+        pfp_url: None,
+        publishing: Default::default(),
+        publishing_error: None,
+        app_audience: CELL_CLEANUP_AUDIENCE.into(),
+    };
     if let Some(result) = replay(&app, &actor, &headers, &id, "cells_unlink", &b).await? {
         let revision = result["interface"]["revision"]
             .as_i64()

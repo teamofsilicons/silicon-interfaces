@@ -59,6 +59,11 @@ pub struct Interface {
     #[serde(default)]
     pub organization_id: Option<String>,
     #[serde(default)]
+    pub author_organizations: Vec<String>,
+    /// UTC Unix seconds. Deleted IDs stay reserved even after recovery expires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<i64>,
+    #[serde(default)]
     pub organization_name: Option<String>,
     #[serde(default)]
     pub organization_access: silicon_publishing_policy::ResourcePolicy,
@@ -217,7 +222,18 @@ impl Interface {
         actor: &Account,
         permission: silicon_publishing_policy::Permission,
     ) -> bool {
-        self.organization_id.as_ref().map_or_else(
+        self.deleted_at.is_none() && self.has_permission(actor, permission)
+    }
+    pub fn has_permission(
+        &self,
+        actor: &Account,
+        permission: silicon_publishing_policy::Permission,
+    ) -> bool {
+        actor.publishing.author_allows(
+            &self.author_organizations,
+            silicon_publishing_policy::ResourceKind::Interfaces,
+            permission,
+        ) || self.organization_id.as_ref().map_or_else(
             || self.is_creator(&actor.uuid),
             |org| {
                 actor.publishing.allows(
@@ -230,6 +246,9 @@ impl Interface {
         )
     }
     pub fn visible(&self, actor: Option<&Account>) -> bool {
+        if self.deleted_at.is_some() {
+            return false;
+        }
         actor.is_some_and(|a| self.permits(a, silicon_publishing_policy::Permission::Read))
             || (self.published
                 && (self.visibility == "public"
@@ -372,7 +391,7 @@ impl Interface {
         missing
     }
     pub fn public_view(&self) -> Value {
-        json!({"organization_id":self.organization_id,"organization_name":self.organization_name,"visibility":self.visibility,"interface_id":self.interface_id,"name":self.name,"logo_url":self.logo_url,"description":self.description,"website_url":self.website_url,"cover_url":self.cover_url,"images":self.images,"platforms":self.platforms,"links":self.links,"published":self.published,"creators":self.creators,"releases":self.releases})
+        json!({"author_organizations":self.author_organizations,"organization_id":self.organization_id,"organization_name":self.organization_name,"visibility":self.visibility,"interface_id":self.interface_id,"name":self.name,"logo_url":self.logo_url,"description":self.description,"website_url":self.website_url,"cover_url":self.cover_url,"images":self.images,"platforms":self.platforms,"links":self.links,"published":self.published,"creators":self.creators,"releases":self.releases})
     }
     /// Filter old listing URLs at the public boundary as well as validating new writes.
     pub fn public_view_filtered(&self, allow_local: bool) -> Value {
