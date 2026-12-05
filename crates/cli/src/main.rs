@@ -7,7 +7,7 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use silicon_accounts_client::{AccountsClient, TokenResponse};
-use silicon_interfaces_client::Client;
+use silicon_interfaces_client::{Client, Upload, encode};
 use std::{
     fs,
     io::{Read, Write},
@@ -25,69 +25,116 @@ Discover published Silicon Interfaces, and create and manage your own.
 
 SIGN IN (Carbons and Silicons alike)
   silicon-accounts login --app silicon-interfaces | silicon-interfaces login --token-stdin
-  silicon-interfaces whoami
+  silicon-interfaces whoami                  # account, eligibility, invitations addressed to you
 
-MANAGE
-  silicon-interfaces list --mine
-  silicon-interfaces request POST /v1/interfaces --body '{\"interface_id\":\"potato\",\"name\":\"Potato\",\"app_ids\":[\"write\"]}'
-  silicon-interfaces request POST /v1/interfaces/potato/invites --body '{\"target\":\"si:helper\"}'
+DISCOVER
+  silicon-interfaces search potato
+  silicon-interfaces show potato
 
-`silicon-interfaces request --help` lists every route. Output is JSON. The sign-in is saved in
+CREATE AND MANAGE
+  silicon-interfaces available potato
+  silicon-interfaces create potato --name Potato --app write --app ring
+  silicon-interfaces update potato --body '{\"description\":\"Grow potatoes with Write and Ring.\"}'
+  silicon-interfaces upload potato logo.png --category image
+  silicon-interfaces readiness potato
+  silicon-interfaces publish potato
+  silicon-interfaces invite potato si:helper # co-creators: c:ID, si:ID or org:ID
+  silicon-interfaces accept INVITE_ID
+
+Commands that change an interface fill in its current revision. `silicon-interfaces request`
+calls any route; its --help lists them all. Output is JSON. An API error is printed as
+{\"error\":{\"code\",\"message\"}} and the command exits 1. The sign-in is saved in
 HOME/.interfaces/session.json (owner-only) and renewed automatically.";
 
 const ROUTES: &str = "\
 ROUTES (PATH may omit /v1/; ID is an interface_id; writes take a JSON --body)
   GET    /v1/me                              Your account, creation eligibility and pending invitations
+  GET    /v1/interfaces?q=TEXT               Search published interfaces (&limit, &offset)
   GET    /v1/interfaces?mine=true            Interfaces you manage (&deleted=true: recoverable ones)
   GET    /v1/interfaces/availability/ID      Whether an interface_id is free
   POST   /v1/interfaces                      Create: {\"interface_id\",\"name\",\"app_ids\":[...],
                                              \"kind\"?: unverified|verified|trusted, \"logo_url\"?, \"organization_id\"?}
   GET    /v1/interfaces/ID                   One interface, with its management details for creators
   PATCH  /v1/interfaces/ID                   Update: {\"revision\":N, ...changed fields}
-  DELETE /v1/interfaces/ID                   Delete (recoverable): {\"revision\":N}
+  DELETE /v1/interfaces/ID                   Delete (restorable for 30 days): {\"interface_id\":ID,\"revision\":N}
   POST   /v1/interfaces/ID/restore           {\"revision\":N}
   GET    /v1/interfaces/ID/readiness         What publishing still needs
   POST   /v1/interfaces/ID/publish           {\"revision\":N} (/unpublish likewise)
-  POST   /v1/interfaces/ID/releases          {\"revision\":N,\"version\":\"1.0.0\",...}
+  POST   /v1/interfaces/ID/uploads?category=image|release   A file's raw bytes (use `upload`)
+  GET    /v1/interfaces/ID/uploads           Its uploaded files
+  POST   /v1/interfaces/ID/releases          {\"revision\":N,\"version\",\"notes\"?,\"assets\":[{\"platform\",\"upload_id\"}]}
   POST   /v1/interfaces/ID/rotate-secret     {\"revision\":N}; the new secret is shown once
   GET    /v1/interfaces/ID/history           Changes and who made them
   GET    /v1/interfaces/ID/requests          Verification and trust requests (POST to make one)
   GET    /v1/interfaces/ID/invites           Its creator invitations
   POST   /v1/interfaces/ID/invites           Invite a co-creator: {\"target\":\"c:ID\" | \"si:ID\" | \"org:ID\"}
   POST   /v1/invites/INVITE_ID/accept        Accept an invitation (/decline to refuse); whoami lists yours
-  POST   /v1/interfaces/ID/leave             Stop being a creator (at least one must remain)
+  POST   /v1/interfaces/ID/leave             Stop being a creator: {\"revision\":N} (at least one must remain)
   PUT    /v1/interfaces/ID/organization-access   {\"revision\":N,\"access\":{...}}
+  DELETE /v1/interfaces/ID/organization-authors/ORG   {\"revision\":N}
   GET    /v1/organizations                   Your organization publishing context
+  GET    /v1/people                          Invitation counts
   POST   /v1/interfaces/ID/resume            Finish an interrupted change
 
-Writes are sent with an Idempotency-Key. When an outcome is unknown, retry with the printed key.
-An API error is printed as {\"error\":{\"code\",\"message\"}} and the command exits 1.";
+Writes are sent with an Idempotency-Key. When an outcome is unknown, retry with the printed key.";
 
 #[derive(Parser)]
 #[command(version, about = "Discover Silicon Interfaces, and create and manage your own", long_about = ABOUT)]
 struct Args {
-    #[arg(
-        long,
-        global = true,
-        env = "INTERFACES_API_URL",
-        default_value = API_URL
-    )]
+    #[arg(long, global = true, env = "INTERFACES_API_URL", default_value = API_URL)]
     api_url: String,
-    #[arg(
-        long,
-        global = true,
-        env = "ACCOUNTS_URL",
-        default_value = ACCOUNTS_URL
-    )]
+    #[arg(long, global = true, env = "ACCOUNTS_URL", default_value = ACCOUNTS_URL)]
     accounts_url: String,
     /// Directory holding .interfaces/, the saved sign-in (default: your home directory).
     #[arg(long, global = true, env = "SILICON_HOME")]
     home: Option<PathBuf>,
+    /// Retry a change whose outcome is unknown with the key it printed.
+    #[arg(long, global = true)]
+    idempotency_key: Option<String>,
+    /// The interface revision a change applies to (default: its current one).
+    #[arg(long, global = true)]
+    revision: Option<i64>,
     /// Output is always JSON; accepted for compatibility with other Silicon CLIs.
     #[arg(long, global = true, hide = true)]
     json: bool,
     #[command(subcommand)]
     command: Command,
+}
+
+#[derive(clap::Args)]
+struct Page {
+    /// Maximum results per page (1–100).
+    #[arg(long, default_value_t = 50)]
+    limit: u8,
+    /// Number of results to skip (0–100000).
+    #[arg(long, default_value_t = 0)]
+    offset: u32,
+}
+
+#[derive(clap::Args)]
+struct JsonBody {
+    /// JSON request body.
+    #[arg(long, conflicts_with = "body_file")]
+    body: Option<String>,
+    /// Read the JSON body from a file, or from stdin with -.
+    #[arg(long)]
+    body_file: Option<PathBuf>,
+}
+
+impl JsonBody {
+    fn read(&self) -> anyhow::Result<Option<Value>> {
+        let text = match (&self.body, &self.body_file) {
+            (Some(b), _) => b.clone(),
+            (None, Some(f)) if f == Path::new("-") => stdin()?,
+            (None, Some(f)) => {
+                fs::read_to_string(f).with_context(|| format!("Could not read {}", f.display()))?
+            }
+            (None, None) => return Ok(None),
+        };
+        Ok(Some(
+            serde_json::from_str(&text).context("The body must be JSON.")?,
+        ))
+    }
 }
 
 #[derive(Subcommand)]
@@ -109,36 +156,115 @@ enum Command {
     Logout,
     /// Your account, interface-creation eligibility and pending creator invitations.
     Whoami,
+    /// Search published interfaces by ID, name or description.
+    Search {
+        query: String,
+        #[command(flatten)]
+        page: Page,
+    },
     /// List published interfaces, or with --mine the interfaces you manage.
     List {
         /// Interfaces you are a creator of, including drafts (needs a sign-in).
         #[arg(long)]
         mine: bool,
-        /// Maximum results per page (1–100, default 50).
-        #[arg(long, default_value_t = 50)]
-        limit: u8,
-        /// Number of results to skip (0–100000).
-        #[arg(long, default_value_t = 0)]
-        offset: u32,
+        /// With --mine: deleted interfaces you can still restore.
+        #[arg(long, requires = "mine")]
+        deleted: bool,
+        #[command(flatten)]
+        page: Page,
     },
-    /// Show one interface (with its management details when you are signed in as a creator).
+    /// Show one interface (with its management details when you are one of its creators).
     Show { interface_id: String },
+    /// Whether an interface ID is still free.
+    Available { interface_id: String },
+    /// Your organizations and what you may create or publish in them.
+    Organizations,
+    /// Create an unpublished interface. Its one-time secret, if any, is shown only now.
+    Create {
+        interface_id: String,
+        #[arg(long)]
+        name: String,
+        /// An app the interface brings together (repeat for each).
+        #[arg(long = "app", value_name = "APP_ID")]
+        apps: Vec<String>,
+        #[arg(long, value_parser = ["unverified", "verified", "trusted"])]
+        kind: Option<String>,
+        #[arg(long)]
+        logo_url: Option<String>,
+        /// Create it in this organization.
+        #[arg(long)]
+        organization: Option<String>,
+    },
+    /// Change settings: name, description, app_ids, app_descriptions, redirect_uris,
+    /// allowed_origins, branding, signin_config, logo_url, cover_url, images, website_url,
+    /// platforms, links, visibility, kind.
+    Update {
+        interface_id: String,
+        #[command(flatten)]
+        body: JsonBody,
+    },
+    /// Delete an interface. It can be restored for 30 days.
+    Delete { interface_id: String },
+    /// Restore a deleted interface (`list --mine --deleted` shows them).
+    Restore { interface_id: String },
+    /// What publishing still needs.
+    Readiness { interface_id: String },
+    /// Publish an interface to the catalog.
+    Publish { interface_id: String },
+    /// Take an interface out of the catalog.
+    Unpublish { interface_id: String },
+    /// Upload an image (logo, cover, gallery) or a release file. Prints its id and url.
+    Upload {
+        interface_id: String,
+        file: PathBuf,
+        #[arg(long, value_parser = ["image", "release"])]
+        category: String,
+        /// Default: from the file extension (png, jpg, webp), otherwise application/octet-stream.
+        #[arg(long)]
+        content_type: Option<String>,
+    },
+    /// Its uploaded files.
+    Uploads { interface_id: String },
+    /// Create a release, with an uploaded release file for each downloadable platform.
+    Release {
+        interface_id: String,
+        #[arg(long)]
+        version: String,
+        #[arg(long)]
+        notes: Option<String>,
+        #[arg(long = "asset", value_name = "PLATFORM=UPLOAD_ID")]
+        assets: Vec<String>,
+    },
+    /// Replace the interface's client secret. The new one is shown only now.
+    RotateSecret { interface_id: String },
+    /// Its change history.
+    History { interface_id: String },
+    /// Its verification and trust requests.
+    Requests { interface_id: String },
+    /// Invite a co-creator by c:ID, si:ID or org:ID. They become a creator once they accept.
+    Invite {
+        interface_id: String,
+        target: String,
+    },
+    /// Its creator invitations.
+    Invites { interface_id: String },
+    /// Accept an invitation addressed to you (`whoami` lists them).
+    Accept { invite_id: String },
+    /// Decline an invitation addressed to you.
+    Decline { invite_id: String },
+    /// Stop being a creator of an interface (at least one must remain).
+    Leave { interface_id: String },
+    /// Finish a change that was interrupted.
+    Resume { interface_id: String },
     /// Call any Interfaces API route as the signed-in account.
     #[command(after_long_help = ROUTES)]
     Request {
         /// GET, POST, PATCH, PUT or DELETE.
         method: String,
-        /// For example /v1/interfaces/potato/publish.
+        /// For example /v1/interfaces/potato/history.
         path: String,
-        /// JSON request body.
-        #[arg(long, conflicts_with = "body_file")]
-        body: Option<String>,
-        /// Read the JSON body from a file, or from stdin with -.
-        #[arg(long)]
-        body_file: Option<PathBuf>,
-        /// Reuse the key printed by an earlier attempt whose outcome is unknown.
-        #[arg(long)]
-        idempotency_key: Option<String>,
+        #[command(flatten)]
+        body: JsonBody,
     },
 }
 
@@ -148,11 +274,240 @@ enum LoginCommand {
     Status,
 }
 
+#[derive(Debug, PartialEq)]
+enum Auth {
+    Required,
+    IfSignedIn,
+    Anonymous,
+}
+
+/// One API call. `revision_of` names the interface whose current revision the body needs.
+#[derive(Debug)]
+struct Call {
+    method: Method,
+    path: String,
+    body: Option<Value>,
+    revision_of: Option<String>,
+    auth: Auth,
+}
+
+/// The API call a command makes, or None for the commands handled on their own.
+fn plan(command: &Command) -> anyhow::Result<Option<Call>> {
+    let call = |method, path: String, body: Option<Value>, auth| Call {
+        method,
+        path,
+        body,
+        revision_of: None,
+        auth,
+    };
+    let change = |method, path: String, id: &str, body: Value| Call {
+        method,
+        path,
+        body: Some(body),
+        revision_of: Some(id.to_owned()),
+        auth: Auth::Required,
+    };
+    let page = |p: &Page| format!("limit={}&offset={}", p.limit, p.offset);
+    use {Auth::*, Command as C, Method as M};
+    Ok(Some(match command {
+        C::Accounts | C::Login { .. } | C::Logout | C::Upload { .. } => return Ok(None),
+        C::Whoami => call(M::GET, "me".into(), None, Required),
+        C::Search { query, page: p } => call(
+            M::GET,
+            format!("interfaces?q={}&{}", encode(query), page(p)),
+            None,
+            IfSignedIn,
+        ),
+        C::List {
+            mine: true,
+            deleted,
+            ..
+        } => call(
+            M::GET,
+            format!("interfaces?mine=true&deleted={deleted}"),
+            None,
+            Required,
+        ),
+        C::List { page: p, .. } => {
+            call(M::GET, format!("interfaces?{}", page(p)), None, IfSignedIn)
+        }
+        C::Show { interface_id } => call(
+            M::GET,
+            format!("interfaces/{interface_id}"),
+            None,
+            IfSignedIn,
+        ),
+        C::Available { interface_id } => call(
+            M::GET,
+            format!("interfaces/availability/{interface_id}"),
+            None,
+            Anonymous,
+        ),
+        C::Organizations => call(M::GET, "organizations".into(), None, Required),
+        C::Create {
+            interface_id,
+            name,
+            apps,
+            kind,
+            logo_url,
+            organization,
+        } => {
+            let mut body = json!({"interface_id":interface_id,"name":name,"app_ids":apps});
+            for (field, value) in [
+                ("kind", kind),
+                ("logo_url", logo_url),
+                ("organization_id", organization),
+            ] {
+                if let Some(v) = value {
+                    body[field] = json!(v);
+                }
+            }
+            call(M::POST, "interfaces".into(), Some(body), Required)
+        }
+        C::Update { interface_id, body } => change(
+            M::PATCH,
+            format!("interfaces/{interface_id}"),
+            interface_id,
+            body.read()?
+                .context("Pass the settings to change with --body or --body-file.")?,
+        ),
+        C::Delete { interface_id } => change(
+            M::DELETE,
+            format!("interfaces/{interface_id}"),
+            interface_id,
+            json!({"interface_id":interface_id}),
+        ),
+        C::Restore { interface_id } => change(
+            M::POST,
+            format!("interfaces/{interface_id}/restore"),
+            interface_id,
+            json!({}),
+        ),
+        C::Publish { interface_id } => change(
+            M::POST,
+            format!("interfaces/{interface_id}/publish"),
+            interface_id,
+            json!({}),
+        ),
+        C::Unpublish { interface_id } => change(
+            M::POST,
+            format!("interfaces/{interface_id}/unpublish"),
+            interface_id,
+            json!({}),
+        ),
+        C::RotateSecret { interface_id } => change(
+            M::POST,
+            format!("interfaces/{interface_id}/rotate-secret"),
+            interface_id,
+            json!({}),
+        ),
+        C::Leave { interface_id } => change(
+            M::POST,
+            format!("interfaces/{interface_id}/leave"),
+            interface_id,
+            json!({}),
+        ),
+        C::Release {
+            interface_id,
+            version,
+            notes,
+            assets,
+        } => {
+            let assets = assets
+                .iter()
+                .map(|a| {
+                    let (platform, upload_id) = a.split_once('=').with_context(|| {
+                        format!("Write --asset as PLATFORM=UPLOAD_ID, not {a}.")
+                    })?;
+                    Ok(json!({"platform":platform,"upload_id":upload_id}))
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            let mut body = json!({"version":version,"assets":assets});
+            if let Some(n) = notes {
+                body["notes"] = json!(n);
+            }
+            change(
+                M::POST,
+                format!("interfaces/{interface_id}/releases"),
+                interface_id,
+                body,
+            )
+        }
+        C::Readiness { interface_id } => call(
+            M::GET,
+            format!("interfaces/{interface_id}/readiness"),
+            None,
+            Required,
+        ),
+        C::Uploads { interface_id } => call(
+            M::GET,
+            format!("interfaces/{interface_id}/uploads"),
+            None,
+            Required,
+        ),
+        C::History { interface_id } => call(
+            M::GET,
+            format!("interfaces/{interface_id}/history"),
+            None,
+            Required,
+        ),
+        C::Requests { interface_id } => call(
+            M::GET,
+            format!("interfaces/{interface_id}/requests"),
+            None,
+            Required,
+        ),
+        C::Invites { interface_id } => call(
+            M::GET,
+            format!("interfaces/{interface_id}/invites"),
+            None,
+            Required,
+        ),
+        C::Invite {
+            interface_id,
+            target,
+        } => call(
+            M::POST,
+            format!("interfaces/{interface_id}/invites"),
+            Some(json!({"target":target})),
+            Required,
+        ),
+        C::Accept { invite_id } => call(
+            M::POST,
+            format!("invites/{invite_id}/accept"),
+            None,
+            Required,
+        ),
+        C::Decline { invite_id } => call(
+            M::POST,
+            format!("invites/{invite_id}/decline"),
+            None,
+            Required,
+        ),
+        C::Resume { interface_id } => call(
+            M::POST,
+            format!("interfaces/{interface_id}/resume"),
+            None,
+            Required,
+        ),
+        C::Request { method, path, body } => {
+            let method = Method::from_bytes(method.to_ascii_uppercase().as_bytes())
+                .context("Use GET, POST, PATCH, PUT or DELETE.")?;
+            let path = path.trim_start_matches('/');
+            let path = path.strip_prefix("v1/").unwrap_or(path).to_owned();
+            call(method, path, body.read()?, Required)
+        }
+    }))
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     let api = Client::new(&args.api_url);
     let store = Store::new(args.home.clone())?;
+    if let Some(call) = plan(&args.command)? {
+        return execute(call, &args, &api, &store).await;
+    }
     match &args.command {
         Command::Accounts => emit(
             &json!({"app_id":APP_ID,"name":"Silicon Interfaces","accounts_url":args.accounts_url,"api_url":args.api_url,"version":env!("CARGO_PKG_VERSION")}),
@@ -251,99 +606,112 @@ async fn main() -> anyhow::Result<()> {
             store.remove()?;
             emit(&json!({"authenticated":false,"revoked":body["revoked"]}))
         }
-        Command::Whoami => {
-            let token = token(&store, &args).await?;
-            respond(
-                api.call(Method::GET, "me", Some(&token), None, None)
-                    .await?,
-                "",
-            )
-        }
-        Command::List { mine: true, .. } => {
-            let token = token(&store, &args).await?;
-            respond(
-                api.call(
-                    Method::GET,
-                    "interfaces?mine=true",
-                    Some(&token),
-                    None,
-                    None,
-                )
-                .await?,
-                "",
-            )
-        }
-        Command::List { limit, offset, .. } => respond(
-            api.call(
-                Method::GET,
-                &format!("interfaces?limit={limit}&offset={offset}"),
-                None,
-                None,
-                None,
-            )
-            .await?,
-            "",
-        ),
-        Command::Show { interface_id } => {
-            let token = match store.read()? {
-                Some(_) => Some(token(&store, &args).await?),
-                None => None,
-            };
-            respond(
-                api.call(
-                    Method::GET,
-                    &format!("interfaces/{interface_id}"),
-                    token.as_deref(),
-                    None,
-                    None,
-                )
-                .await?,
-                "",
-            )
-        }
-        Command::Request {
-            method,
-            path,
-            body,
-            body_file,
-            idempotency_key,
+        Command::Upload {
+            interface_id,
+            file,
+            category,
+            content_type,
         } => {
-            let method = Method::from_bytes(method.to_ascii_uppercase().as_bytes())
-                .context("Use GET, POST, PATCH, PUT or DELETE.")?;
-            let path = path.trim_start_matches('/');
-            let path = path.strip_prefix("v1/").unwrap_or(path);
-            let text = match (body, body_file) {
-                (Some(b), _) => Some(b.clone()),
-                (None, Some(f)) if f == Path::new("-") => Some(stdin()?),
-                (None, Some(f)) => Some(
-                    fs::read_to_string(f)
-                        .with_context(|| format!("Could not read {}", f.display()))?,
-                ),
-                (None, None) => None,
-            };
-            let body = text
-                .map(|t| serde_json::from_str::<Value>(&t).context("The body must be JSON."))
-                .transpose()?;
-            let write = method != Method::GET;
-            let key = write.then(|| {
-                idempotency_key
-                    .clone()
-                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
+            let filename = file
+                .file_name()
+                .and_then(|n| n.to_str())
+                .with_context(|| format!("{} has no usable file name.", file.display()))?
+                .to_owned();
+            let content_type = content_type.clone().unwrap_or_else(|| {
+                let lower = filename.to_ascii_lowercase();
+                match lower.rsplit('.').next() {
+                    Some("png") => "image/png",
+                    Some("jpg" | "jpeg") => "image/jpeg",
+                    Some("webp") => "image/webp",
+                    _ => "application/octet-stream",
+                }
+                .into()
             });
-            // Interfaces' write routes read a JSON body even when every field is optional.
-            let body = body.or_else(|| write.then(|| json!({})));
-            let retry = key
-                .as_deref()
-                .map(|k| format!(" To retry safely, pass --idempotency-key {k}."))
-                .unwrap_or_default();
-            let token = token(&store, &args).await?;
-            let result = api
-                .call(method, path, Some(&token), key.as_deref(), body.as_ref())
+            let handle = tokio::fs::File::open(file)
                 .await
-                .with_context(|| format!("The request's outcome is unknown.{retry}"))?;
+                .with_context(|| format!("Could not open {}", file.display()))?;
+            let len = handle.metadata().await?.len();
+            let token = token(&store, &args).await?;
+            let key = args
+                .idempotency_key
+                .clone()
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            let retry = format!(" To retry safely, pass --idempotency-key {key}.");
+            let upload = Upload {
+                filename,
+                content_type,
+                body: handle.into(),
+                len,
+            };
+            let path = format!("interfaces/{interface_id}/uploads?category={category}");
+            let result = api
+                .upload(&path, &token, &key, upload)
+                .await
+                .with_context(|| format!("The upload's outcome is unknown.{retry}"))?;
             respond(result, &retry)
         }
+        _ => unreachable!("planned commands return above"),
     }
+}
+
+/// Makes a planned call: signs it, fills in the interface's current revision when the body
+/// needs one, and keys every write so a retry after an unknown outcome is safe.
+async fn execute(call: Call, args: &Args, api: &Client, store: &Store) -> anyhow::Result<()> {
+    let token = match call.auth {
+        Auth::Required => Some(token(store, args).await?),
+        Auth::IfSignedIn if store.read()?.is_some() => Some(token(store, args).await?),
+        _ => None,
+    };
+    let write = call.method != Method::GET;
+    // Interfaces' write routes read a JSON body even when every field is optional.
+    let mut body = call.body.or_else(|| write.then(|| json!({})));
+    let mut pinned = String::new();
+    if let (Some(id), Some(b)) = (&call.revision_of, body.as_mut())
+        && b.get("revision").is_none()
+    {
+        let revision = match args.revision {
+            Some(n) => n,
+            None => {
+                let (status, view) = api
+                    .call(
+                        Method::GET,
+                        &format!("interfaces/{id}"),
+                        token.as_deref(),
+                        None,
+                        None,
+                    )
+                    .await?;
+                if status != 200 {
+                    return respond((status, view), "");
+                }
+                view["interface"]["revision"]
+                    .as_i64()
+                    .context("Interfaces did not report the interface's revision.")?
+            }
+        };
+        b["revision"] = json!(revision);
+        pinned = format!(" --revision {revision}");
+    }
+    let key = write.then(|| {
+        args.idempotency_key
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
+    });
+    let retry = key
+        .as_deref()
+        .map(|k| format!(" To retry safely, pass --idempotency-key {k}{pinned}."))
+        .unwrap_or_default();
+    let result = api
+        .call(
+            call.method,
+            &call.path,
+            token.as_deref(),
+            key.as_deref(),
+            body.as_ref(),
+        )
+        .await
+        .with_context(|| format!("The request's outcome is unknown.{retry}"))?;
+    respond(result, &retry)
 }
 
 /// A valid access token for the saved sign-in, renewed first if it is about to expire. The
@@ -546,6 +914,95 @@ mod tests {
         assert!(parse_slt("slt_").is_err());
         assert!(parse_slt("sar_refresh").is_err());
         assert!(parse_slt("").is_err());
+    }
+
+    fn planned(argv: &[&str]) -> Call {
+        let args =
+            Args::try_parse_from(std::iter::once("silicon-interfaces").chain(argv.iter().copied()))
+                .unwrap();
+        plan(&args.command).unwrap().unwrap()
+    }
+
+    #[test]
+    fn the_command_line_is_consistent() {
+        <Args as clap::CommandFactory>::command().debug_assert();
+    }
+
+    #[test]
+    fn commands_map_to_their_routes_and_bodies() {
+        let c = planned(&["search", "potato farm", "--limit", "5"]);
+        assert_eq!(
+            (c.method, c.path.as_str(), c.auth),
+            (
+                Method::GET,
+                "interfaces?q=potato%20farm&limit=5&offset=0",
+                Auth::IfSignedIn
+            )
+        );
+        let c = planned(&["list", "--mine", "--deleted"]);
+        assert_eq!(
+            (c.path.as_str(), c.auth),
+            ("interfaces?mine=true&deleted=true", Auth::Required)
+        );
+        let c = planned(&[
+            "create", "potato", "--name", "Potato", "--app", "write", "--app", "ring", "--kind",
+            "verified",
+        ]);
+        assert_eq!(
+            (c.method, c.path.as_str(), c.revision_of),
+            (Method::POST, "interfaces", None)
+        );
+        assert_eq!(
+            c.body.unwrap(),
+            json!({"interface_id":"potato","name":"Potato","app_ids":["write","ring"],"kind":"verified"})
+        );
+        let c = planned(&["update", "potato", "--body", r#"{"description":"Grow"}"#]);
+        assert_eq!(
+            (c.method, c.path.as_str(), c.revision_of.as_deref()),
+            (Method::PATCH, "interfaces/potato", Some("potato"))
+        );
+        let c = planned(&["delete", "potato"]);
+        assert_eq!(
+            (c.method, c.body.unwrap()),
+            (Method::DELETE, json!({"interface_id":"potato"}))
+        );
+        let c = planned(&["publish", "potato"]);
+        assert_eq!(
+            (c.path.as_str(), c.revision_of.as_deref()),
+            ("interfaces/potato/publish", Some("potato"))
+        );
+        let c = planned(&[
+            "release",
+            "potato",
+            "--version",
+            "1.0.0",
+            "--asset",
+            "linux-x86_64=u1",
+        ]);
+        assert_eq!(
+            c.body.unwrap(),
+            json!({"version":"1.0.0","assets":[{"platform":"linux-x86_64","upload_id":"u1"}]})
+        );
+        let c = planned(&["invite", "potato", "c:saket"]);
+        assert_eq!(
+            (c.path.as_str(), c.body.unwrap(), c.revision_of),
+            (
+                "interfaces/potato/invites",
+                json!({"target":"c:saket"}),
+                None
+            )
+        );
+        let c = planned(&["accept", "i1"]);
+        assert_eq!(
+            (c.method, c.path.as_str()),
+            (Method::POST, "invites/i1/accept")
+        );
+        let c = planned(&["request", "patch", "/v1/interfaces/potato", "--body", "{}"]);
+        assert_eq!(
+            (c.method, c.path.as_str(), c.revision_of),
+            (Method::PATCH, "interfaces/potato", None)
+        );
+        assert_eq!(planned(&["available", "potato"]).auth, Auth::Anonymous);
     }
 
     #[test]

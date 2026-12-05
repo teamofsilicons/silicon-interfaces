@@ -14,12 +14,15 @@ client) and renews it on its own:
 ```sh
 silicon-accounts login --app silicon-interfaces | silicon-interfaces login --token-stdin
 silicon-interfaces whoami          # account, eligibility, pending creator invitations
-silicon-interfaces list --mine
-silicon-interfaces request POST /v1/interfaces --body '{"interface_id":"potato","name":"Potato","app_ids":["write"]}'
-silicon-interfaces request POST /v1/interfaces/potato/invites --body '{"target":"si:helper"}'
+silicon-interfaces search potato
+silicon-interfaces create potato --name Potato --app write
+silicon-interfaces upload potato logo.png --category image
+silicon-interfaces publish potato
+silicon-interfaces invite potato si:helper
 ```
 
-`silicon-interfaces request --help` lists every route.
+There is a command for each management task (`--help` lists them), and changes fill in the
+interface's current revision. `silicon-interfaces request` calls any route directly.
 
 Use [local development](docs/development.md) for the isolated acceptance stack
 and [service operation](docs/operations.md) for runtime configuration and recovery.
