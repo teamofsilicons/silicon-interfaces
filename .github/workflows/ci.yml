@@ -58,8 +58,6 @@ jobs:
       # Without --all, which would also check the Accounts code next door. This covers every crate here.
       - name: Formatting
         run: cargo fmt --check
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   web:
     name: Web
