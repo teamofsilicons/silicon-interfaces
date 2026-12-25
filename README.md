@@ -1,8 +1,26 @@
 # Silicon Interfaces
 
+Last updated: 2026-12-26
+
 Interfaces bring Silicon apps into a single experience. Creators configure and publish them in the shared developer portal; the public Interfaces site is for discovery. Accounts owns authentication and trust, Apps supplies interface documentation and licenses, and this service owns the registry, creators, publication and releases.
 
 The product contract is [understanding.md](understanding.md). Implementation and acceptance progress are tracked in [docs/implementation.md](docs/implementation.md). A source build is not evidence of a deployed release.
+
+## Where things are
+
+| Folder | What it is |
+| --- | --- |
+| [`crates/server`](crates/server/README.md) | The backend: registry, sign-in checks, uploads |
+| [`crates/core`](crates/core/README.md) | What an interface is and the rules for a valid one |
+| [`crates/client`](crates/client/README.md) | Rust library that calls the backend |
+| [`crates/cli`](crates/cli/README.md) | The `silicon-interfaces` command-line tool |
+| [`web`](web/README.md) | The public catalog |
+| [`deploy`](deploy/README.md) | Packaging, installing and backing up the production server |
+| `migrations` | Database changes, applied in order when the backend starts |
+| `scripts` | The local stack, acceptance checks and the command-line package |
+| `vendor` | A copy of the shared publishing rules; see its `PROVENANCE.md` |
+
+When you change code in a folder, update its README and its "Last updated" date.
 
 ## Command line
 
