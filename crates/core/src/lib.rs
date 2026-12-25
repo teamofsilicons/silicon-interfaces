@@ -18,6 +18,12 @@ impl Default for Kind {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Account {
+    #[serde(skip)]
+    pub publishing: silicon_publishing_policy::Context,
+    #[serde(skip)]
+    pub publishing_error: Option<String>,
+    #[serde(skip)]
+    pub app_audience: String,
     pub uuid: String,
     pub id: String,
     pub display_name: String,
@@ -48,6 +54,16 @@ pub struct Release {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Interface {
+    #[serde(default)]
+    pub created_by: Option<String>,
+    #[serde(default)]
+    pub organization_id: Option<String>,
+    #[serde(default)]
+    pub organization_name: Option<String>,
+    #[serde(default)]
+    pub organization_access: silicon_publishing_policy::ResourcePolicy,
+    #[serde(default = "public_visibility")]
+    pub visibility: String,
     pub interface_id: String,
     pub name: String,
     #[serde(default)]
@@ -87,6 +103,9 @@ pub struct Interface {
 }
 fn object() -> Value {
     json!({})
+}
+fn public_visibility() -> String {
+    "public".into()
 }
 pub fn valid_id(id: &str) -> bool {
     (3..=30).contains(&id.len())
@@ -163,6 +182,37 @@ pub fn public_listing_url(value: &str, allow_local: bool) -> Result<(), String> 
     http_url(value, allow_local)
 }
 impl Interface {
+    pub fn permits(
+        &self,
+        actor: &Account,
+        permission: silicon_publishing_policy::Permission,
+    ) -> bool {
+        self.organization_id.as_ref().map_or_else(
+            || self.is_creator(&actor.uuid),
+            |org| {
+                actor.publishing.allows(
+                    org,
+                    silicon_publishing_policy::ResourceKind::Interfaces,
+                    &self.organization_access,
+                    permission,
+                )
+            },
+        )
+    }
+    pub fn visible(&self, actor: Option<&Account>) -> bool {
+        actor.is_some_and(|a| self.permits(a, silicon_publishing_policy::Permission::Read))
+            || (self.published
+                && (self.visibility == "public"
+                    || self.organization_id.as_ref().is_some_and(|org| {
+                        actor.is_some_and(|a| {
+                            a.publishing.audience_allows(
+                                org,
+                                silicon_publishing_policy::ResourceKind::Interfaces,
+                                &self.organization_access,
+                            )
+                        })
+                    })))
+    }
     pub fn validate_public_urls(&self, allow_local: bool) -> Result<(), String> {
         for url in self
             .logo_url
@@ -189,7 +239,7 @@ impl Interface {
         if self.name.trim().is_empty() || self.name.len() > 160 {
             return Err("Name must contain 1–160 characters.".into());
         }
-        if self.creators.is_empty() {
+        if self.creators.is_empty() && self.organization_id.is_none() {
             return Err("An interface must retain at least one creator.".into());
         }
         if self.kind != Kind::Trusted && self.app_ids.is_empty() {
@@ -292,7 +342,7 @@ impl Interface {
         missing
     }
     pub fn public_view(&self) -> Value {
-        json!({"interface_id":self.interface_id,"name":self.name,"logo_url":self.logo_url,"description":self.description,"website_url":self.website_url,"cover_url":self.cover_url,"images":self.images,"platforms":self.platforms,"links":self.links,"published":self.published,"creators":self.creators,"releases":self.releases})
+        json!({"organization_id":self.organization_id,"organization_name":self.organization_name,"visibility":self.visibility,"interface_id":self.interface_id,"name":self.name,"logo_url":self.logo_url,"description":self.description,"website_url":self.website_url,"cover_url":self.cover_url,"images":self.images,"platforms":self.platforms,"links":self.links,"published":self.published,"creators":self.creators,"releases":self.releases})
     }
     /// Filter old listing URLs at the public boundary as well as validating new writes.
     pub fn public_view_filtered(&self, allow_local: bool) -> Value {

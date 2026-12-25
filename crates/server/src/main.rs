@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use silicon_accounts_client::{AccountsClient, VerifyOptions, verify_access_token};
 use silicon_interfaces_core::*;
+use silicon_publishing_policy::{Permission, ResourceKind, ResourcePolicy};
 use sqlx::{PgPool, Row};
 use std::{collections::BTreeMap, sync::Arc};
 use uuid::Uuid;
@@ -33,6 +34,7 @@ struct App {
     cipher: Arc<Aes256Gcm>,
 }
 struct Config {
+    organizations_url: Option<String>,
     accounts_url: String,
     internal_token: String,
     public_url: String,
@@ -178,7 +180,36 @@ async fn actor(app: &App, headers: &HeaderMap) -> Result<Account> {
             "Account identity did not match the session.",
         ));
     }
+    let (publishing, publishing_error) = match &app.config.organizations_url {
+        Some(base) => match silicon_publishing_policy::fetch(
+            base,
+            if claims.aud == ["developer"] {
+                "developer"
+            } else {
+                "silicon-interfaces"
+            },
+            token,
+            &a.uuid,
+        )
+        .await
+        {
+            Ok(context) => (context, None),
+            Err(message) => (Default::default(), Some(message)),
+        },
+        None => (
+            Default::default(),
+            Some("Organizations is not configured.".into()),
+        ),
+    };
     Ok(Account {
+        publishing,
+        publishing_error,
+        app_audience: if claims.aud == ["developer"] {
+            "developer"
+        } else {
+            "silicon-interfaces"
+        }
+        .into(),
         uuid: a.uuid,
         id: a.id,
         display_name: a.display_name,
@@ -276,7 +307,12 @@ async fn load(app: &App, id: &str) -> Result<Interface> {
 }
 async fn owned(app: &App, id: &str, a: &Account) -> Result<Interface> {
     let i = load(app, id).await?;
-    if !i.is_creator(&a.uuid) {
+    if i.organization_id.is_some()
+        && let Some(error) = &a.publishing_error
+    {
+        return Err(Error::new(503, "organizations_unavailable", error));
+    }
+    if !i.permits(a, Permission::Read) {
         return Err(Error::forbidden());
     }
     Ok(i)
@@ -317,6 +353,10 @@ async fn main() -> anyhow::Result<()> {
         "Invalid upload limits"
     );
     let config = Config {
+        organizations_url: Some(
+            std::env::var("INTERFACES_ORGANIZATIONS_URL")
+                .unwrap_or_else(|_| "https://organizations.teamofsilicons.com".into()),
+        ),
         accounts_url: accounts_url.clone(),
         internal_token: std::env::var("ACCOUNTS_INTERNAL_TOKEN")?,
         public_url,

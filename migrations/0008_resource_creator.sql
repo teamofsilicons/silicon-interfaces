@@ -1,0 +1,2 @@
+-- Preserve the creator independently of later changes to collaborators.
+UPDATE interfaces i SET state=jsonb_set(state,'{created_by}',to_jsonb(COALESCE((SELECT actor_uuid FROM events e WHERE e.interface_id=i.interface_id AND e.action='create' ORDER BY id LIMIT 1),state#>>'{creators,0,uuid}'))) WHERE state->>'created_by' IS NULL AND COALESCE((SELECT actor_uuid FROM events e WHERE e.interface_id=i.interface_id AND e.action='create' ORDER BY id LIMIT 1),state#>>'{creators,0,uuid}') IS NOT NULL;

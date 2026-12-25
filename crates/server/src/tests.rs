@@ -44,6 +44,7 @@ async fn setup(failure: u16) -> (App, Upstream, tokio::task::JoinHandle<()>, PgP
         axum::serve(listener, router).await.unwrap();
     });
     let config = Config {
+        organizations_url: None,
         allow_local_urls: true,
         accounts_url: origin.clone(),
         internal_token: "test-only".into(),
@@ -64,6 +65,9 @@ async fn setup(failure: u16) -> (App, Upstream, tokio::task::JoinHandle<()>, PgP
 }
 fn actor_fixture() -> Account {
     Account {
+        publishing: Default::default(),
+        publishing_error: None,
+        app_audience: String::new(),
         uuid: Uuid::new_v4().to_string(),
         id: "c:fixture".into(),
         display_name: "Fixture".into(),
@@ -537,5 +541,86 @@ async fn public_catalog_filters_drafts_and_paginates_literal_search() {
             .status,
         StatusCode::UNPROCESSABLE_ENTITY
     );
+    cleanup(app, task, admin, name).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; run with INTERFACES_TEST_ADMIN_URL and --ignored"]
+async fn organization_drafts_do_not_leak_credentials_and_replays_recheck_roles() {
+    let (app, mock, task, admin, name) = setup(0).await;
+    let mut author = actor_fixture();
+    author.publishing=serde_json::from_value(json!({"account_uuid":author.uuid,"organizations":[{"org_id":"example","name":"Example","admin":false,"teams":["drafts"],"permissions":{"interfaces":["create"]}}]})).unwrap();
+    let mut i = proposed(&author);
+    i.organization_id = Some("example".into());
+    i.organization_name = Some("Example".into());
+    i.organization_access = ResourcePolicy::for_creator(&author.uuid);
+    i.visibility = "private".into();
+    i.created_by = Some(author.uuid.clone());
+    let request = json!({"organization_id":"example"});
+    let h = headers();
+    let result = registry::mutate(
+        &app,
+        &author,
+        &h,
+        &i.interface_id,
+        "create",
+        &request,
+        i.clone(),
+        true,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(result.get("interface_secret").is_none());
+    assert!(i.permits(&author, Permission::Edit));
+    assert!(!i.permits(&author, Permission::Publish));
+    let mut published = i.clone();
+    published.revision += 1;
+    published.published = true;
+    assert_eq!(
+        registry::mutate(
+            &app,
+            &author,
+            &h,
+            &i.interface_id,
+            "publish",
+            &json!({}),
+            published.clone(),
+            false,
+            false
+        )
+        .await
+        .unwrap_err()
+        .status,
+        StatusCode::FORBIDDEN
+    );
+    let mut member = actor_fixture();
+    member.publishing=serde_json::from_value(json!({"account_uuid":member.uuid,"organizations":[{"org_id":"example","name":"Example","admin":false,"teams":[],"permissions":{"interfaces":[]}}]})).unwrap();
+    assert!(!i.visible(Some(&member)));
+    assert!(published.visible(Some(&member)));
+    assert!(!published.visible(None));
+    published.organization_access.audience.exclude.insert(
+        silicon_publishing_policy::Subject::Account(member.uuid.clone()),
+    );
+    assert!(!published.visible(Some(&member)));
+    author.publishing.organizations.clear();
+    assert_eq!(
+        registry::mutate(
+            &app,
+            &author,
+            &h,
+            &i.interface_id,
+            "create",
+            &request,
+            i.clone(),
+            true,
+            false
+        )
+        .await
+        .unwrap_err()
+        .status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(mock.receipts.lock().await.len(), 1);
     cleanup(app, task, admin, name).await;
 }

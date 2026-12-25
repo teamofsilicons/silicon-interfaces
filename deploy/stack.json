@@ -19,7 +19,8 @@
       "Default": "t4g.small",
       "AllowedValues": [
         "t4g.small",
-        "t4g.medium"
+        "t4g.medium",
+        "t4g.micro"
       ]
     },
     "StorageGiB": {
