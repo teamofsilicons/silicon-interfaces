@@ -8,6 +8,8 @@ name = "silicon-interfaces"
 path = "src/main.rs"
 [dependencies]
 silicon-interfaces-client.workspace = true
+silicon-accounts-client.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 reqwest.workspace = true

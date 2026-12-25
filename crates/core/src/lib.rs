@@ -18,6 +18,12 @@ impl Default for Kind {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Account {
+    #[serde(skip)]
+    pub publishing: silicon_publishing_policy::Context,
+    #[serde(skip)]
+    pub publishing_error: Option<String>,
+    #[serde(skip)]
+    pub app_audience: String,
     pub uuid: String,
     pub id: String,
     pub display_name: String,
@@ -48,6 +54,21 @@ pub struct Release {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Interface {
+    #[serde(default)]
+    pub created_by: Option<String>,
+    #[serde(default)]
+    pub organization_id: Option<String>,
+    #[serde(default)]
+    pub author_organizations: Vec<String>,
+    /// UTC Unix seconds. Deleted IDs stay reserved even after recovery expires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<i64>,
+    #[serde(default)]
+    pub organization_name: Option<String>,
+    #[serde(default)]
+    pub organization_access: silicon_publishing_policy::ResourcePolicy,
+    #[serde(default = "public_visibility")]
+    pub visibility: String,
     pub interface_id: String,
     pub name: String,
     #[serde(default)]
@@ -62,6 +83,9 @@ pub struct Interface {
     pub redirect_uris: Vec<String>,
     #[serde(default)]
     pub allowed_origins: Vec<String>,
+    /// The current Cell broker, maintained only by the Cell-link operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell_broker: Option<CellBroker>,
     #[serde(default = "object")]
     pub branding: Value,
     #[serde(default = "object")]
@@ -85,8 +109,38 @@ pub struct Interface {
     #[serde(default)]
     pub releases: Vec<Release>,
 }
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CellBroker {
+    pub cell_id: String,
+    pub callback_url: String,
+    pub generation: i64,
+    #[serde(default = "broker_active")]
+    pub active: bool,
+}
+fn broker_active() -> bool {
+    true
+}
+impl CellBroker {
+    pub fn succeeds(&self, previous: Option<&Self>) -> bool {
+        self.generation > 0
+            && match previous {
+                None => true,
+                Some(old) => {
+                    (self.generation > old.generation
+                        && (self.active
+                            || (self.cell_id == old.cell_id
+                                && self.callback_url == old.callback_url)))
+                        || (self.generation == old.generation && self == old)
+                }
+            }
+    }
+}
 fn object() -> Value {
     json!({})
+}
+fn public_visibility() -> String {
+    "public".into()
 }
 pub fn valid_id(id: &str) -> bool {
     (3..=30).contains(&id.len())
@@ -163,6 +217,51 @@ pub fn public_listing_url(value: &str, allow_local: bool) -> Result<(), String> 
     http_url(value, allow_local)
 }
 impl Interface {
+    pub fn permits(
+        &self,
+        actor: &Account,
+        permission: silicon_publishing_policy::Permission,
+    ) -> bool {
+        self.deleted_at.is_none() && self.has_permission(actor, permission)
+    }
+    pub fn has_permission(
+        &self,
+        actor: &Account,
+        permission: silicon_publishing_policy::Permission,
+    ) -> bool {
+        actor.publishing.author_allows(
+            &self.author_organizations,
+            silicon_publishing_policy::ResourceKind::Interfaces,
+            permission,
+        ) || self.organization_id.as_ref().map_or_else(
+            || self.is_creator(&actor.uuid),
+            |org| {
+                actor.publishing.allows(
+                    org,
+                    silicon_publishing_policy::ResourceKind::Interfaces,
+                    &self.organization_access,
+                    permission,
+                )
+            },
+        )
+    }
+    pub fn visible(&self, actor: Option<&Account>) -> bool {
+        if self.deleted_at.is_some() {
+            return false;
+        }
+        actor.is_some_and(|a| self.permits(a, silicon_publishing_policy::Permission::Read))
+            || (self.published
+                && (self.visibility == "public"
+                    || self.organization_id.as_ref().is_some_and(|org| {
+                        actor.is_some_and(|a| {
+                            a.publishing.audience_allows(
+                                org,
+                                silicon_publishing_policy::ResourceKind::Interfaces,
+                                &self.organization_access,
+                            )
+                        })
+                    })))
+    }
     pub fn validate_public_urls(&self, allow_local: bool) -> Result<(), String> {
         for url in self
             .logo_url
@@ -189,7 +288,7 @@ impl Interface {
         if self.name.trim().is_empty() || self.name.len() > 160 {
             return Err("Name must contain 1–160 characters.".into());
         }
-        if self.creators.is_empty() {
+        if self.creators.is_empty() && self.organization_id.is_none() {
             return Err("An interface must retain at least one creator.".into());
         }
         if self.kind != Kind::Trusted && self.app_ids.is_empty() {
@@ -292,7 +391,7 @@ impl Interface {
         missing
     }
     pub fn public_view(&self) -> Value {
-        json!({"interface_id":self.interface_id,"name":self.name,"logo_url":self.logo_url,"description":self.description,"website_url":self.website_url,"cover_url":self.cover_url,"images":self.images,"platforms":self.platforms,"links":self.links,"published":self.published,"creators":self.creators,"releases":self.releases})
+        json!({"author_organizations":self.author_organizations,"organization_id":self.organization_id,"organization_name":self.organization_name,"visibility":self.visibility,"interface_id":self.interface_id,"name":self.name,"logo_url":self.logo_url,"description":self.description,"website_url":self.website_url,"cover_url":self.cover_url,"images":self.images,"platforms":self.platforms,"links":self.links,"published":self.published,"creators":self.creators,"releases":self.releases})
     }
     /// Filter old listing URLs at the public boundary as well as validating new writes.
     pub fn public_view_filtered(&self, allow_local: bool) -> Value {
@@ -334,6 +433,39 @@ impl Interface {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cell_broker_generation_cannot_be_rewound_or_reused_for_another_cell() {
+        let one = CellBroker {
+            cell_id: "one".into(),
+            callback_url: "https://one.example/interface-auth/callback".into(),
+            generation: 1,
+            active: true,
+        };
+        let two = CellBroker {
+            cell_id: "two".into(),
+            callback_url: "https://two.example/interface-auth/callback".into(),
+            generation: 2,
+            active: true,
+        };
+        assert!(one.succeeds(None));
+        assert!(one.succeeds(Some(&one)));
+        assert!(two.succeeds(Some(&one)));
+        assert!(!one.succeeds(Some(&two)));
+        let conflicting = CellBroker {
+            generation: 2,
+            ..one
+        };
+        assert!(!conflicting.succeeds(Some(&two)));
+        let tombstone = CellBroker {
+            cell_id: two.cell_id.clone(),
+            callback_url: two.callback_url.clone(),
+            generation: 3,
+            active: false,
+        };
+        assert!(tombstone.succeeds(Some(&two)));
+        assert!(tombstone.succeeds(Some(&tombstone)));
+        assert!(!two.succeeds(Some(&tombstone)));
+    }
     fn sample() -> Interface {
         serde_json::from_value(json!({"interface_id":"potato","name":"Potato","app_ids":["write"],"revision":1,"creators":[{"uuid":"a","id":"c:owner","display_name":"Owner"}]})).unwrap()
     }
@@ -357,10 +489,17 @@ mod tests {
         i.kind = Kind::Trusted;
         i.redirect_uris
             .push("https://example.com/private-callback".into());
+        i.cell_broker = Some(CellBroker {
+            cell_id: "private-cell".into(),
+            callback_url: "https://example.com/interface-auth/callback".into(),
+            generation: 1,
+            active: true,
+        });
         let public = i.public_view();
         assert!(public.get("kind").is_none());
         assert!(public.get("redirect_uris").is_none());
         assert!(public.get("app_ids").is_none());
+        assert!(public.get("cell_broker").is_none());
     }
     #[test]
     fn cannot_publish_a_platform_without_a_download() {

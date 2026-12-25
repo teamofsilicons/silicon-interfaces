@@ -20,7 +20,15 @@ the Cells migration-capable updater is a separate release gate.
    durable 32-plus-character random value), and `ACCOUNTS_INTERNAL_TOKEN`. The
    last value is the **Interfaces-scoped** bridge token configured as
    `ACCOUNTS_INTERFACES_INTERNAL_TOKEN` on Accounts, never the broader Apps sync
-   token. Optionally set `INTERFACES_UPLOAD_QUOTA_BYTES`; the default is 10 GiB.
+   token. To enable the Cell broker, also set a separate, randomly generated
+   `INTERFACES_CELLS_LINK_TOKEN` (32–512 URL-safe characters) to the same value
+   as the protected `CELLS_INTERFACES_LINK_TOKEN` in the Cells runtime secret.
+   This dedicated credential must differ from the Accounts bridge token and the
+   Interface seal key. Provision it privately on both services and verify the
+   coordinated release before enabling the Developer Cell gate. Subsequent
+   installations refuse to silently remove or replace a configured credential;
+   `--allow-cells-link-token-change` is for a planned, coordinated rotation on
+   both services. Optionally set `INTERFACES_UPLOAD_QUOTA_BYTES`; the default is 10 GiB.
    `INTERFACES_DEVELOPER_PROXY_IP` defaults to `3.138.98.112`, the currently
    verified Accounts/Developer Elastic IP; verify or override it before release
    and whenever Developer's egress IP changes.
@@ -87,6 +95,13 @@ sign-in. Check systemd readiness, public certificates, local and public health,
 catalog, authenticated Developer creation and signing in before calling the
 release live. Verify actual archive hashes and the running executable rather
 than relying on a health endpoint alone.
+
+A reviewed launcher may hold `/run/silicon-interfaces/operation.lock` through
+its final live-release check and pass that same open descriptor with `--lock-fd`.
+The installer validates the root-owned lock file's identity and permissions and
+rechecks its exclusive lock before doing any installation work. This avoids a
+gap between a launcher's check and the installer's lock acquisition. Without
+`--lock-fd`, the installer acquires the same lock itself.
 
 ## Backups and recovery
 

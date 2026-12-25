@@ -95,7 +95,7 @@ const icon = (item, cls='') => {
   return `<span class="icon ${cls}">${url ? `<img src="${esc(url)}" alt="" loading="lazy">` : esc((item.name || '?').slice(0,1).toUpperCase())}</span>`;
 };
 const chips = item => list(item.platforms).length ? `<div class="platforms">${list(item.platforms).map(p => badge(label(p))).join('')}</div>` : '';
-const creators = item => list(item.creators).map(c => c.display_name && c.id && c.display_name !== c.id ? `${c.display_name} (${c.id})` : c.display_name || c.id).filter(Boolean).join(', ');
+const creators = item => list(item.creators).map(c => c.display_name && c.id && c.display_name !== c.id ? `${c.display_name} (${c.id})` : c.display_name || c.id).filter(Boolean).concat(list(item.author_organizations).map(id => `org:${id}`)).join(', ');
 const nav = `<a class="skip-link" href="#main">Skip to content</a><header class="site-header"><div class="wrap header-inner"><a class="brand" href="/" aria-label="Silicon Interfaces home"><span class="brand-mark" aria-hidden="true">◌</span><span>Silicon Interfaces</span></a><nav class="header-links" aria-label="Main navigation"><a class="${linkClasses('secondary')} header-cta" href="${developerUrl}">Create an interface <span aria-hidden="true">↗</span></a></nav></div></header>`;
 const footer = `<footer class="footer"><div class="wrap footer-inner"><span>Silicon Interfaces · Made for what you want to do.</span><span><a href="https://teamofsilicons.com">Team of Silicons ↗</a></span></div></footer>`;
 function layout({title, description, content, script=''}) {

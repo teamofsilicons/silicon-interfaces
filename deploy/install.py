@@ -17,6 +17,7 @@ import pwd
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import tarfile
 import tempfile
@@ -91,6 +92,50 @@ def environment(values):
     return "".join(lines)
 
 
+def configure_cells_link(values, secret, prior, allow_change=False):
+    """Carry the dedicated Cell link credential without silently rotating it."""
+    token = secret.get("INTERFACES_CELLS_LINK_TOKEN")
+    previous = prior.get("INTERFACES_CELLS_LINK_TOKEN")
+    if token is not None and (
+        not isinstance(token, str)
+        or not re.fullmatch(r"[A-Za-z0-9_-]{32,512}", token)
+        or token in (secret.get("ACCOUNTS_INTERNAL_TOKEN"), secret.get("INTERFACES_SEAL_KEY"))
+    ):
+        raise ValueError("Invalid dedicated Cell link credential")
+    if previous is not None and token != previous and not allow_change:
+        raise ValueError("Cell link credential changed; use the coordinated rotation procedure")
+    result = dict(values)
+    if token is not None:
+        result["INTERFACES_CELLS_LINK_TOKEN"] = token
+    return result
+
+
+def acquire_operation_lock(path, inherited=None, *, owner=0):
+    """Acquire the exact lock file, optionally borrowing a caller-held FD."""
+    path = Path(path)
+    if inherited is not None and (not isinstance(inherited, int) or inherited < 3):
+        raise ValueError("Invalid inherited operation lock")
+    fd = inherited if inherited is not None else os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        entry = os.stat(path, follow_symlinks=False)
+        opened = os.fstat(fd)
+        if (not stat.S_ISREG(entry.st_mode) or not stat.S_ISREG(opened.st_mode)
+                or entry.st_uid != owner or opened.st_uid != owner
+                or stat.S_IMODE(entry.st_mode) != 0o600 or stat.S_IMODE(opened.st_mode) != 0o600
+                or entry.st_nlink != 1 or opened.st_nlink != 1
+                or (entry.st_dev, entry.st_ino) != (opened.st_dev, opened.st_ino)):
+            raise ValueError("Unexpected operation lock identity")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("Another backup or installation is running") from None
+        return fd
+    except Exception:
+        if inherited is None:
+            os.close(fd)
+        raise
+
+
 def atomic_write(path, value, mode=0o644):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -149,6 +194,8 @@ def main():
     parser.add_argument("--bucket", required=True)
     parser.add_argument("--region", default="us-east-2")
     parser.add_argument("--initialize-empty", action="store_true", help="Explicitly initialize a brand-new registry; never use for recovery")
+    parser.add_argument("--allow-cells-link-token-change", action="store_true", help="Permit a coordinated Cell link credential rotation")
+    parser.add_argument("--lock-fd", type=int, help="Borrow the already held operation lock from a reviewed launcher")
     args = parser.parse_args()
     if os.geteuid() != 0:
         parser.error("run as root")
@@ -161,11 +208,10 @@ def main():
     os.umask(0o077)
     lock_dir = Path("/run/silicon-interfaces")
     lock_dir.mkdir(mode=0o700, exist_ok=True)
-    lock_fd = os.open(lock_dir / "operation.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        raise RuntimeError("Another backup or installation is running") from None
+    parent = lock_dir.lstat()
+    if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != 0 or stat.S_IMODE(parent.st_mode) != 0o700:
+        raise RuntimeError("Unexpected operation lock directory")
+    lock_fd = acquire_operation_lock(lock_dir / "operation.lock", args.lock_fd)
     root = Path("/opt/silicon-interfaces")
     # User-data creates this directory private; the release contains no secrets
     # and must be traversable by the dedicated unprivileged service users.
@@ -208,8 +254,8 @@ def main():
             raise ValueError("Upload quota must be at least 512 MiB and no more than one third of disk capacity")
         data = Path("/var/lib/silicon-interfaces/uploads")
         existing_env = Path("/etc/silicon-interfaces/api.env")
+        prior = {}
         if existing_env.exists():
-            prior = {}
             for line in existing_env.read_text().splitlines():
                 key, _, value = line.partition("=")
                 parsed = shlex.split(value)
@@ -217,6 +263,8 @@ def main():
                     prior[key] = parsed[0]
             if prior.get("INTERFACES_SEAL_KEY") != seal or prior.get("INTERFACES_DATABASE_URL") != database:
                 raise RuntimeError("Seal key or database changed; use an explicit recovery procedure")
+        # Validate before stopping any service or taking the pre-migration backup.
+        cells_link = configure_cells_link({}, secret, prior, args.allow_cells_link_token_change)
         run("cloud-init", "status", "--wait", stdout=subprocess.DEVNULL)
         for user in ("interfaces-api", "interfaces-web", "interfaces-caddy"):
             try:
@@ -265,6 +313,7 @@ def main():
             "INTERFACES_UPLOAD_CONCURRENCY": "4", "INTERFACES_UPLOAD_TIMEOUT_SECONDS": "900",
             "INTERFACES_DEVELOPER_PROXY_IP": developer_ip,
         }
+        values.update(cells_link)
         atomic_write(existing_env, environment(values), 0o600)
         for path in stage.rglob("*"):
             path.chmod(0o755 if path.is_dir() or path.parent.name == "bin" else 0o644)
@@ -302,8 +351,8 @@ def main():
         run("systemctl", "restart", "interfaces-api", "interfaces-web")
         wait_health("http://127.0.0.1:8670/health/ready")
         wait_health("http://127.0.0.1:8671/")
-        migrations = run("runuser", "-u", "postgres", "--", "psql", "-d", "silicon_interfaces", "-Atqc", "SELECT string_agg(version::text, ',' ORDER BY version) FROM _sqlx_migrations WHERE success AND version BETWEEN 1 AND 7", text=True, capture_output=True, env=postgres_env()).stdout.strip()
-        if migrations != "1,2,3,4,5,6,7":
+        migrations = run("runuser", "-u", "postgres", "--", "psql", "-d", "silicon_interfaces", "-Atqc", "SELECT string_agg(version::text, ',' ORDER BY version) FROM _sqlx_migrations WHERE success AND version BETWEEN 1 AND 8", text=True, capture_output=True, env=postgres_env()).stdout.strip()
+        if migrations != "1,2,3,4,5,6,7,8":
             raise RuntimeError("Required registry migrations were not applied")
         subprocess.run(["python3", str(release / "backup.py"), "--bucket", args.bucket, "--region", args.region, "--lock-fd", str(lock_fd)], check=True, pass_fds=(lock_fd,))
         run("systemctl", "enable", "interfaces-caddy", "interfaces-backup.timer")

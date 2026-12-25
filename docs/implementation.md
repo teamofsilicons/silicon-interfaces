@@ -72,3 +72,16 @@ An Accounts test invocation initially used the wrong default PostgreSQL port; re
 - Real production OAuth provider sign-in and package publication have not been exercised by the local acceptance checks above. Production infrastructure, DNS/TLS and migrations were verified as recorded in the activation record.
 
 Package publication, real external-provider acceptance and the disabled production Cell integration remain separate from the local evidence above.
+
+## Organization publishers
+
+Create accepts `organization_id`. `GET /v1/organizations` returns current context; `GET /v1/people` returns invitation counts. An organization creator gets Read/Edit, with no secret returned on creation. Publish/release requires Publish; credentials, collaborators, verification requests, Cell links and organization access require Manage. `PUT /v1/interfaces/{id}/organization-access` accepts `{revision, access}`. `visibility` is public or private; private published listings and uploads use the organization resource audience. Anonymous catalog results remain public-only. Authenticated catalog results include authorized private publications. Organization ownership survives creator departure, and operation replays recheck current grants. The generic Rust client/CLI request method exposes these routes. See the Apps organization-publishing guide for the shared policy JSON.
+
+
+### Organization authors and interface lifecycle
+
+A work account defaults to its organization when creating an interface. Create permission is required. An explicit `organization_id: null` chooses a personal publisher.
+
+In **Creators → Organization authors**, enter an organization ID. The invitation API accepts `{"target":"org:studio"}` on `POST /v1/interfaces/{id}/invites`. A recipient with Interfaces Manage permission can respond in **Invitations**. Accepted members use their organization's Interfaces Read, Edit and Publish grants. A host manager can remove an organization in **Creators** or with `DELETE /v1/interfaces/{id}/organization-authors/{org}` and the current revision.
+
+In **Settings**, a manager can type the interface ID and choose **Delete interface**. The API accepts `DELETE /v1/interfaces/{id}` with the exact `interface_id` and `revision`. Deletion hides the listing and uploads, cancels pending invitations and disables Accounts sign-in. **Interfaces → Deleted interfaces → Restore interface** restores the prior publication state within 30 days. Use `GET /v1/interfaces?mine=true&deleted=true` for the recovery revision and deadline, then `POST /v1/interfaces/{id}/restore` with that revision. The ID stays reserved.

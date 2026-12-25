@@ -43,7 +43,9 @@ async fn upload(
     body: Body,
 ) -> Result<Json<Value>> {
     let a = actor(&app, &headers).await?;
-    owned(&app, &id, &a).await?;
+    if !owned(&app, &id, &a).await?.permits(&a, Permission::Edit) {
+        return Err(Error::forbidden());
+    }
     let key = request_key(&headers)?;
     let category = q
         .get("category")
@@ -116,6 +118,7 @@ async fn upload(
             &app,
             &id,
             &a,
+            &headers,
             category,
             &filename,
             content_type,
@@ -161,7 +164,8 @@ pub(crate) async fn before_deadline<T>(
 async fn process_upload(
     app: &App,
     id: &str,
-    a: &Account,
+    _a: &Account,
+    headers: &HeaderMap,
     category: &str,
     filename: &str,
     content_type: &str,
@@ -213,6 +217,8 @@ async fn process_upload(
         .bind(upload_id.to_string())
         .execute(&mut *tx)
         .await?;
+    // Revalidate organization membership after a potentially long upload.
+    let a = actor(&app, &headers).await?;
     // Recheck ownership under the interface lock after a potentially long upload.
     let state: Value =
         sqlx::query_scalar("SELECT state FROM interfaces WHERE interface_id=$1 FOR UPDATE")
@@ -220,7 +226,7 @@ async fn process_upload(
             .fetch_one(&mut *tx)
             .await?;
     let i: Interface = serde_json::from_value(state)?;
-    if !i.is_creator(&a.uuid) {
+    if !i.permits(&a, Permission::Edit) {
         let _ = tokio::fs::remove_file(&temp).await;
         return Err(Error::forbidden());
     }
@@ -299,9 +305,9 @@ async fn download(
         || i.releases
             .iter()
             .any(|r| r.assets.iter().any(|a| a.url == public_url));
-    if !i.published || !referenced {
+    if !i.visible(None) || !referenced {
         let a = actor(&app, &headers).await?;
-        if !i.is_creator(&a.uuid) {
+        if !i.permits(&a, Permission::Read) && !(i.visible(Some(&a)) && referenced) {
             return Err(Error::missing());
         }
     }
