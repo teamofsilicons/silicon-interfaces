@@ -1,10 +1,126 @@
 use super::*;
+const CELL_CLEANUP_AUDIENCE: &str = "internal-cells-unlink";
+
+fn require_operation(i: &Interface, actor: &Account, action: &str) -> Result<()> {
+    if action == "cells_unlink" {
+        // Only the authenticated Cells bridge sets this identity. Its exact binding is checked by both services.
+        return if actor.app_audience == CELL_CLEANUP_AUDIENCE {
+            Ok(())
+        } else {
+            Err(Error::forbidden())
+        };
+    }
+    let permission = match action {
+        "create" => Permission::Create,
+        "publish" | "unpublish" | "release" => Permission::Publish,
+        "delete"
+        | "restore"
+        | "remove_organization"
+        | "rotate"
+        | "rotate_secret"
+        | "cells_link"
+        | "organization_access" => Permission::Manage,
+        _ => Permission::Edit,
+    };
+    let lifecycle = matches!(action, "delete" | "restore");
+    if i.deleted_at.is_some() && !lifecycle {
+        return Err(Error::missing());
+    }
+    if !i.has_permission(actor, permission) {
+        if let Some(error) = &actor.publishing_error
+            && (i.organization_id.is_some() || !i.author_organizations.is_empty())
+        {
+            return Err(Error::new(503, "organizations_unavailable", error));
+        }
+        return Err(Error::forbidden());
+    }
+    Ok(())
+}
+async fn organization_access(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>> {
+    let a = actor(&app, &headers).await?;
+    let mut i = owned(&app, &id, &a).await?;
+    require_operation(&i, &a, "organization_access")?;
+    let org = i
+        .organization_id
+        .as_deref()
+        .ok_or_else(|| Error::invalid("This interface has a personal publisher."))?;
+    if let Some(result) = replay(&app, &a, &headers, &id, "organization_access", &body).await? {
+        return Ok(Json(result));
+    }
+    check_revision(&i, &body)?;
+    let policy: ResourcePolicy = serde_json::from_value(body["access"].clone())?;
+    policy.validate().map_err(Error::invalid)?;
+    let base = app.config.organizations_url.as_deref().ok_or_else(|| {
+        Error::new(
+            503,
+            "organizations_unavailable",
+            "Organizations is not configured.",
+        )
+    })?;
+    let response = app
+        .http
+        .post(format!(
+            "{}/v1/integrations/{}/orgs/{org}/publishing-policy/validate",
+            base.trim_end_matches('/'),
+            a.app_audience
+        ))
+        .bearer_auth(bearer(&headers).unwrap_or_default())
+        .json(&policy)
+        .send()
+        .await
+        .map_err(|_| {
+            Error::new(
+                503,
+                "organizations_unavailable",
+                "Organizations could not validate these grants.",
+            )
+        })?;
+    if !response.status().is_success() {
+        return Err(Error::invalid(
+            "Choose current members and teams in the organization.",
+        ));
+    }
+    i.organization_access = policy;
+    i.revision += 1;
+    Ok(Json(
+        mutate(
+            &app,
+            &a,
+            &headers,
+            &id,
+            "organization_access",
+            &body,
+            i,
+            false,
+            false,
+        )
+        .await?,
+    ))
+}
 pub fn routes() -> Router<App> {
     Router::new()
         .route("/v1/me", get(me))
+        .route("/v1/organizations", get(organizations))
         .route("/v1/interfaces", get(list).post(create))
         .route("/v1/interfaces/availability/{id}", get(available))
-        .route("/v1/interfaces/{id}", get(show).patch(update))
+        .route(
+            "/v1/interfaces/{id}",
+            get(show).patch(update).delete(delete_interface),
+        )
+        .route("/v1/interfaces/{id}/restore", post(restore_interface))
+        .route(
+            "/v1/interfaces/{id}/organization-authors/{org}",
+            axum::routing::delete(remove_organization),
+        )
+        .route(
+            "/v1/interfaces/{id}/organization-access",
+            axum::routing::put(organization_access),
+        )
         .route("/v1/interfaces/{id}/readiness", get(readiness))
         .route("/v1/interfaces/{id}/publish", post(publish))
         .route("/v1/interfaces/{id}/unpublish", post(unpublish))
@@ -16,7 +132,21 @@ pub fn routes() -> Router<App> {
         )
         .route("/v1/interfaces/{id}/releases", post(release))
         .route("/v1/interfaces/{id}/cells-link", post(cells_link))
+        .route(
+            "/v1/internal/cells/interfaces/{id}/unlink",
+            post(cells_unlink),
+        )
         .route("/v1/interfaces/{id}/resume", post(resume))
+}
+async fn organizations(
+    State(app): State<App>,
+    headers: HeaderMap,
+) -> Result<Json<silicon_publishing_policy::Context>> {
+    let a = actor(&app, &headers).await?;
+    if let Some(error) = a.publishing_error {
+        return Err(Error::new(503, "organizations_unavailable", error));
+    }
+    Ok(Json(a.publishing))
 }
 async fn me(State(app): State<App>, headers: HeaderMap) -> Result<Json<Value>> {
     let a = actor(&app, &headers).await?;
@@ -28,7 +158,7 @@ async fn me(State(app): State<App>, headers: HeaderMap) -> Result<Json<Value>> {
         None,
     )
     .await?;
-    let rows=sqlx::query("SELECT inv.id,inv.interface_id,i.state->>'name' AS interface_name,inv.inviter_uuid,inv.target_uuid,inv.status,inv.created_at::text FROM invitations inv JOIN interfaces i USING(interface_id) WHERE inv.target_uuid=$1 AND inv.status='pending' ORDER BY inv.created_at DESC").bind(&a.uuid).fetch_all(&app.db).await?;
+    let rows=sqlx::query("SELECT inv.id,inv.interface_id,i.state->>'name' AS interface_name,inv.inviter_uuid,inv.target_uuid,inv.status,inv.created_at::text FROM invitations inv JOIN interfaces i USING(interface_id) WHERE (inv.target_uuid=$1 OR inv.target_uuid=ANY($2)) AND i.state->>'deleted_at' IS NULL AND inv.status='pending' ORDER BY inv.created_at DESC").bind(&a.uuid).bind(a.publishing.invitation_targets(ResourceKind::Interfaces)).fetch_all(&app.db).await?;
     let invites=rows.iter().map(|r|json!({"id":r.get::<Uuid,_>("id"),"interface_id":r.get::<String,_>("interface_id"),"interface_name":r.get::<String,_>("interface_name"),"inviter_uuid":r.get::<String,_>("inviter_uuid"),"target_uuid":r.get::<String,_>("target_uuid"),"status":r.get::<String,_>("status"),"created_at":r.get::<String,_>("created_at")})).collect::<Vec<_>>();
     Ok(Json(
         json!({"account":a,"eligibility":eligibility,"invites":invites}),
@@ -47,10 +177,17 @@ pub(crate) async fn list(
         )
         .fetch_all(&app.db)
         .await?;
+        let deleted = q.get("deleted").is_some_and(|v| v == "true");
         let mut interfaces = Vec::new();
         for state in rows {
             let i: Interface = serde_json::from_value(state)?;
-            if i.is_creator(&a.uuid) {
+            if deleted {
+                if let Some(at) = i.deleted_at
+                    && i.has_permission(&a, Permission::Manage)
+                {
+                    interfaces.push(json!({"interface_id":i.interface_id,"name":i.name,"revision":i.revision,"deleted_at":at,"restore_until":at+RECOVERY_SECONDS}));
+                }
+            } else if i.permits(&a, Permission::Read) {
                 interfaces.push(management_view(&app, &i, &a).await?);
             }
         }
@@ -59,10 +196,28 @@ pub(crate) async fn list(
     let limit = parse_page(&q, "limit", 50, 1, 100)?;
     let offset = parse_page(&q, "offset", 0, 0, 100_000)?;
     let search = q.get("q").map(|q| q.to_lowercase()).unwrap_or_default();
+    if headers.contains_key("authorization") {
+        let viewer = actor(&app, &headers).await?;
+        let rows:Vec<Value>=sqlx::query_scalar("SELECT state FROM interfaces WHERE state->>'deleted_at' IS NULL AND state->>'published'='true' AND strpos(lower(concat_ws(' ',interface_id,state->>'name',state->>'description')),$1)>0 ORDER BY updated_at DESC,interface_id ASC").bind(&search).fetch_all(&app.db).await?;
+        let mut visible = Vec::new();
+        for state in rows {
+            let i: Interface = serde_json::from_value(state)?;
+            if i.visible(Some(&viewer))
+                && q.get("organization_id")
+                    .is_none_or(|org| i.organization_id.as_ref() == Some(org))
+            {
+                visible.push(i.public_view_filtered(app.config.allow_local_urls));
+            }
+        }
+        let has_more = visible.len() > (offset + limit) as usize;
+        return Ok(Json(
+            json!({"interfaces":visible.into_iter().skip(offset as usize).take(limit as usize).collect::<Vec<_>>(),"pagination":{"limit":limit,"offset":offset,"has_more":has_more}}),
+        ));
+    }
     // strpos treats % and _ as literal characters, as the former substring
     // implementation did. Limit+1 lets clients know there is another page
     // without an unbounded count query or exposing any draft state.
-    let rows: Vec<Value> = sqlx::query_scalar("SELECT state FROM interfaces WHERE state->>'published'='true' AND strpos(lower(concat_ws(' ', interface_id, state->>'name', state->>'description')), $1) > 0 ORDER BY updated_at DESC, interface_id ASC LIMIT $2 OFFSET $3")
+    let rows: Vec<Value> = sqlx::query_scalar("SELECT state FROM interfaces WHERE state->>'deleted_at' IS NULL AND state->>'published'='true' AND COALESCE(state->>'visibility','public')='public' AND strpos(lower(concat_ws(' ', interface_id, state->>'name', state->>'description')), $1) > 0 ORDER BY updated_at DESC, interface_id ASC LIMIT $2 OFFSET $3")
         .bind(search).bind(limit + 1).bind(offset).fetch_all(&app.db).await?;
     let has_more = rows.len() > limit as usize;
     let mut interfaces = Vec::with_capacity(rows.len().min(limit as usize));
@@ -105,15 +260,19 @@ async fn show(
     headers: HeaderMap,
 ) -> Result<Json<Value>> {
     let i = load(&app, &id).await?;
-    if bearer(&headers).is_some() {
-        let a = actor(&app, &headers).await?;
-        if i.is_creator(&a.uuid) {
+    let viewer = if bearer(&headers).is_some() {
+        Some(actor(&app, &headers).await?)
+    } else {
+        None
+    };
+    if let Some(a) = &viewer {
+        if i.permits(&a, Permission::Read) {
             return Ok(Json(
                 json!({"interface":management_view(&app,&i,&a).await?}),
             ));
         }
     }
-    if !i.published {
+    if !i.visible(viewer.as_ref()) {
         return Err(Error::missing());
     }
     Ok(Json(
@@ -127,16 +286,61 @@ async fn create(
 ) -> Result<Json<Value>> {
     let a = actor(&app, &headers).await?;
     let mut input = body.clone();
+    if input.get("organization_id").is_none()
+        && let Some(org) = a
+            .publishing
+            .default_publisher(&a.id)
+            .map_err(Error::invalid)?
+    {
+        input["organization_id"] = json!(org);
+    }
     let object = input
         .as_object_mut()
         .ok_or_else(|| Error::invalid("Expected an interface object."))?;
     for k in object.keys() {
-        if !["interface_id", "name", "logo_url", "kind", "app_ids"].contains(&k.as_str()) {
+        if ![
+            "interface_id",
+            "name",
+            "logo_url",
+            "kind",
+            "app_ids",
+            "organization_id",
+        ]
+        .contains(&k.as_str())
+        {
             return Err(Error::invalid(format!("{k} is not a creation field.")));
         }
     }
+    object.insert("created_by".into(), json!(a.uuid));
     object.insert("creators".into(), json!([a.clone()]));
     object.insert("revision".into(), json!(1));
+    if let Some(org) = object
+        .get("organization_id")
+        .filter(|v| !v.is_null())
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    {
+        if let Some(error) = &a.publishing_error {
+            return Err(Error::new(503, "organizations_unavailable", error));
+        }
+        if !a.publishing.allows(
+            &org,
+            ResourceKind::Interfaces,
+            &ResourcePolicy::default(),
+            Permission::Create,
+        ) {
+            return Err(Error::forbidden());
+        }
+        object.insert(
+            "organization_access".into(),
+            json!(ResourcePolicy::for_creator(&a.uuid)),
+        );
+        object.insert(
+            "organization_name".into(),
+            json!(a.publishing.organization(&org).map(|o| &o.name)),
+        );
+        object.insert("visibility".into(), json!("private"));
+    }
     let i: Interface = serde_json::from_value(input)?;
     i.validate().map_err(Error::invalid)?;
     i.validate_public_urls(app.config.allow_local_urls)
@@ -182,6 +386,7 @@ async fn update(
             "images",
             "platforms",
             "links",
+            "visibility",
         ]
         .contains(&k.as_str())
         {
@@ -192,6 +397,12 @@ async fn update(
         v[k] = value.clone();
     }
     let mut i: Interface = serde_json::from_value(v)?;
+    if !["public", "private"].contains(&i.visibility.as_str()) {
+        return Err(Error::invalid("Use public or private visibility."));
+    }
+    if i.visibility != old.visibility && !old.permits(&a, Permission::Manage) {
+        return Err(Error::forbidden());
+    }
     i.revision += 1;
     i.validate().map_err(Error::invalid)?;
     i.validate_public_urls(app.config.allow_local_urls)
@@ -221,6 +432,105 @@ async fn readiness(
     let missing = i.readiness();
     Ok(Json(json!({"ready":missing.is_empty(),"missing":missing})))
 }
+const RECOVERY_SECONDS: i64 = 30 * 24 * 60 * 60;
+
+async fn delete_interface(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>> {
+    if body["interface_id"].as_str() != Some(&id) {
+        return Err(Error::invalid(
+            "Type the exact interface ID to confirm deletion.",
+        ));
+    }
+    lifecycle(&app, &id, &headers, &body, "delete").await
+}
+
+async fn restore_interface(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>> {
+    lifecycle(&app, &id, &headers, &body, "restore").await
+}
+
+async fn lifecycle(
+    app: &App,
+    id: &str,
+    headers: &HeaderMap,
+    body: &Value,
+    action: &str,
+) -> Result<Json<Value>> {
+    let actor = actor(app, headers).await?;
+    let mut interface = load(app, id).await?;
+    require_operation(&interface, &actor, action)?;
+    if let Some(result) = replay(app, &actor, headers, id, action, body).await? {
+        return Ok(Json(result));
+    }
+    check_revision(&interface, body)?;
+    let now = chrono::Utc::now().timestamp();
+    interface.deleted_at = match (action, interface.deleted_at) {
+        ("delete", None) => Some(now),
+        ("restore", Some(at)) if now < at + RECOVERY_SECONDS => None,
+        ("restore", Some(_)) => {
+            return Err(Error::conflict("The 30-day recovery period has ended."));
+        }
+        _ => {
+            return Err(Error::conflict(
+                "This interface has already changed. Refresh its status.",
+            ));
+        }
+    };
+    interface.revision += 1;
+    Ok(Json(
+        mutate(
+            app, &actor, headers, id, action, body, interface, false, false,
+        )
+        .await?,
+    ))
+}
+
+async fn remove_organization(
+    State(app): State<App>,
+    Path((id, org)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>> {
+    let actor = actor(&app, &headers).await?;
+    let mut i = owned(&app, &id, &actor).await?;
+    let request = json!({"revision":body["revision"],"organization_id":org});
+    if let Some(response) =
+        replay(&app, &actor, &headers, &id, "remove_organization", &request).await?
+    {
+        return Ok(Json(response));
+    }
+    check_revision(&i, &request)?;
+    let index = i
+        .author_organizations
+        .iter()
+        .position(|o| o == &org)
+        .ok_or_else(Error::missing)?;
+    i.author_organizations.remove(index);
+    i.revision += 1;
+    Ok(Json(
+        mutate(
+            &app,
+            &actor,
+            &headers,
+            &id,
+            "remove_organization",
+            &request,
+            i,
+            false,
+            false,
+        )
+        .await?,
+    ))
+}
+
 async fn publish(
     State(app): State<App>,
     Path(id): Path<String>,
@@ -338,7 +648,7 @@ async fn request_status(
     Json(mut b): Json<Value>,
 ) -> Result<Json<Value>> {
     let a = actor(&app, &headers).await?;
-    owned(&app, &id, &a).await?;
+    require_operation(&owned(&app, &id, &a).await?, &a, "organization_access")?;
     b.as_object_mut()
         .ok_or_else(|| Error::invalid("Expected a request object."))?
         .insert("actor_uuid".into(), json!(a.uuid));
@@ -421,6 +731,24 @@ async fn release(
         mutate(&app, &a, &headers, &id, "release", &b, i, false, false).await?,
     ))
 }
+fn sync_payload(i: &Interface, actor: &str, action: &str, rotate: bool) -> Value {
+    let mut sync = json!({"interface_id":i.interface_id,"actor_uuid":actor,"revision":i.revision,"name":i.name,"logo_url":i.logo_url,"kind":i.kind,"app_ids":i.app_ids,"redirect_uris":i.redirect_uris,"allowed_origins":i.allowed_origins,"cell_broker":i.cell_broker,"branding":i.branding,"signin_config":i.signin_config,"app_descriptions":i.app_descriptions,"active":i.deleted_at.is_none(),"rotate_secret":rotate});
+    if action == "cells_unlink" {
+        sync["cell_broker_cleanup"] = json!(true);
+    }
+    sync
+}
+
+fn operation_response(app: &App, saved: &str) -> Result<Value> {
+    let response = app.unseal(saved)?;
+    if response == json!({"cell_link_cancelled":true}) {
+        return Err(Error::conflict(
+            "This Cell-link operation was safely cancelled. Start a new selection.",
+        ));
+    }
+    Ok(response)
+}
+
 /// Persist the intent before remote synchronization. Retries resume the same remote
 /// idempotency key, so a crash never duplicates a secret rotation or loses its result.
 #[allow(clippy::too_many_arguments)]
@@ -435,6 +763,11 @@ pub async fn mutate(
     create: bool,
     rotate: bool,
 ) -> Result<Value> {
+    if create {
+        require_operation(&proposed, a, action)?;
+    } else {
+        require_operation(&load(app, id).await?, a, action)?;
+    }
     let key = request_key(headers)?;
     let hash = format!(
         "{:x}",
@@ -455,8 +788,8 @@ pub async fn mutate(
             ));
         }
         if let Some(saved) = old.get::<Option<String>, _>("response_cipher") {
-            lock_owned(&mut tx, id, a).await?;
-            let response = app.unseal(&saved)?;
+            require_operation(&lock_owned(&mut tx, id, a).await?, a, action)?;
+            let response = operation_response(app, &saved)?;
             tx.commit().await?;
             return Ok(response);
         }
@@ -472,9 +805,7 @@ pub async fn mutate(
         } else {
             let row=sqlx::query("SELECT state,revision,pending_operation FROM interfaces WHERE interface_id=$1 FOR UPDATE").bind(id).fetch_one(&mut *tx).await?;
             let current: Interface = serde_json::from_value(row.get("state"))?;
-            if !current.is_creator(&a.uuid) {
-                return Err(Error::forbidden());
-            }
+            require_operation(&current, a, action)?;
             if row.get::<i64, _>("revision") != proposed.revision - 1 {
                 return Err(Error::conflict(
                     "This interface changed. Reload before saving.",
@@ -508,7 +839,8 @@ async fn complete_operation(
     create: bool,
     rotate: bool,
 ) -> Result<Value> {
-    let sync = json!({"interface_id":i.interface_id,"actor_uuid":a.uuid,"revision":i.revision,"name":i.name,"logo_url":i.logo_url,"kind":i.kind,"app_ids":i.app_ids,"redirect_uris":i.redirect_uris,"allowed_origins":i.allowed_origins,"branding":i.branding,"signin_config":i.signin_config,"app_descriptions":i.app_descriptions,"active":true,"rotate_secret":rotate});
+    require_operation(&load(app, id).await?, a, action)?;
+    let sync = sync_payload(&i, &a.uuid, action, rotate);
     let remote = match internal(
         app,
         reqwest::Method::POST,
@@ -520,7 +852,8 @@ async fn complete_operation(
     {
         Ok(v) => v,
         Err(e) => {
-            if matches!(e.status.as_u16(), 400 | 401 | 403 | 404 | 422)
+            if !matches!(action, "cells_link" | "cells_unlink")
+                && matches!(e.status.as_u16(), 400 | 401 | 403 | 404 | 422)
                 && !e.code.starts_with("idempotency_")
             {
                 let mut tx = app.db.begin().await?;
@@ -539,11 +872,13 @@ async fn complete_operation(
         }
     };
     let mut response = json!({"interface":i});
-    if let Some(secret) = remote.get("interface_secret") {
+    if let Some(secret) = remote.get("interface_secret")
+        && !(create && i.organization_id.is_some())
+    {
         response["interface_secret"] = secret.clone();
     }
     let mut tx = app.db.begin().await?;
-    lock_owned(&mut tx, id, a).await?;
+    require_operation(&lock_owned(&mut tx, id, a).await?, a, action)?;
     sqlx::query("SELECT id FROM operations WHERE id=$1 FOR UPDATE")
         .bind(op_id)
         .fetch_one(&mut *tx)
@@ -554,11 +889,19 @@ async fn complete_operation(
             .fetch_one(&mut *tx)
             .await?;
     if let Some(saved) = saved {
-        let response = app.unseal(&saved)?;
+        let response = operation_response(app, &saved)?;
         tx.commit().await?;
         return Ok(response);
     }
     sqlx::query("UPDATE interfaces SET state=$2,revision=$3,pending_operation=NULL,updated_at=now() WHERE interface_id=$1 AND pending_operation=$4").bind(id).bind(serde_json::to_value(&i)?).bind(i.revision).bind(op_id).execute(&mut *tx).await?;
+    if action == "delete" {
+        sqlx::query(
+            "UPDATE invitations SET status='cancelled' WHERE interface_id=$1 AND status='pending'",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    }
     sqlx::query("INSERT INTO events(interface_id,actor_uuid,action,detail) VALUES($1,$2,$3,$4)")
         .bind(id)
         .bind(&a.uuid)
@@ -591,7 +934,7 @@ async fn replay(
         )?)
     );
     let mut tx = app.db.begin().await?;
-    lock_owned(&mut tx, id, a).await?;
+    require_operation(&lock_owned(&mut tx, id, a).await?, a, action)?;
     let row = sqlx::query(
         "SELECT request_hash,response_cipher FROM operations WHERE actor_uuid=$1 AND key=$2",
     )
@@ -606,7 +949,7 @@ async fn replay(
             ));
         }
         if let Some(saved) = row.get::<Option<String>, _>("response_cipher") {
-            let response = app.unseal(&saved)?;
+            let response = operation_response(app, &saved)?;
             tx.commit().await?;
             return Ok(Some(response));
         }
@@ -627,10 +970,235 @@ async fn lock_owned(
             .await?
             .ok_or_else(Error::missing)?;
     let current: Interface = serde_json::from_value(state)?;
-    if !current.is_creator(&a.uuid) {
+    if a.app_audience != CELL_CLEANUP_AUDIENCE
+        && !current.permits(a, Permission::Read)
+        && !(current.deleted_at.is_some() && current.has_permission(a, Permission::Manage))
+    {
         return Err(Error::forbidden());
     }
     Ok(current)
+}
+
+fn require_cells_link_service(configured: Option<&str>, headers: &HeaderMap) -> Result<()> {
+    use subtle::ConstantTimeEq;
+    let expected = configured.ok_or_else(Error::forbidden)?;
+    let supplied = headers
+        .get("x-cells-service-authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .filter(|v| !v.is_empty())
+        .ok_or_else(Error::forbidden)?;
+    let expected_hash = Sha256::digest(expected.as_bytes());
+    let supplied_hash = Sha256::digest(supplied.as_bytes());
+    if !bool::from(expected_hash[..].ct_eq(&supplied_hash[..])) {
+        return Err(Error::forbidden());
+    }
+    Ok(())
+}
+fn require_existing_origins(requested: &[String], allowed: &[String]) -> Result<()> {
+    if requested.iter().any(|origin| !allowed.contains(origin)) {
+        return Err(Error::conflict(
+            "The frontend origin is not currently allowed. Update Interface settings explicitly.",
+        ));
+    }
+    Ok(())
+}
+
+/// Recover only the pending Cell link that the exact old-Cell unlink names.
+/// Accounts serializes reconciliation with sync and either confirms the exact
+/// committed request or durably cancels it before a delayed request can run.
+async fn reconcile_pending_cell_link(
+    app: &App,
+    id: &str,
+    cell_id: &str,
+    callback: &str,
+    generation: i64,
+) -> Result<()> {
+    let mut tx = app.db.begin().await?;
+    let row = sqlx::query(
+        "SELECT state,revision,pending_operation FROM interfaces WHERE interface_id=$1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(Error::missing)?;
+    let Some(op): Option<Uuid> = row.get("pending_operation") else {
+        tx.commit().await?;
+        return Ok(());
+    };
+    let current: Interface = serde_json::from_value(row.get::<Value, _>("state"))?;
+    let revision: i64 = row.get("revision");
+    let pending=sqlx::query("SELECT actor_uuid,target_id,action,is_creation,rotates_secret,proposed_state,response_cipher FROM operations WHERE id=$1 FOR UPDATE")
+        .bind(op).fetch_optional(&mut *tx).await?.ok_or_else(||Error::conflict("The pending Interface operation requires operator reconciliation."))?;
+    if pending.get::<String, _>("action") != "cells_link" {
+        tx.commit().await?;
+        return Ok(());
+    }
+    let actor: String = pending.get("actor_uuid");
+    let proposed: Interface = serde_json::from_value(pending.get::<Value, _>("proposed_state"))?;
+    let matches = pending.get::<String, _>("target_id") == id
+        && pending.get::<String, _>("action") == "cells_link"
+        && !pending.get::<bool, _>("is_creation")
+        && !pending.get::<bool, _>("rotates_secret")
+        && pending
+            .get::<Option<String>, _>("response_cipher")
+            .is_none()
+        && current.is_creator(&actor)
+        && proposed.interface_id == id
+        && revision.checked_add(1) == Some(proposed.revision)
+        && proposed.cell_broker.as_ref().is_some_and(|b| {
+            b.active
+                && b.cell_id == cell_id
+                && b.callback_url == callback
+                && b.generation == generation
+        });
+    if !matches {
+        return Err(Error::conflict(
+            "An unrelated Interface update is pending; reconcile it before unlinking.",
+        ));
+    }
+    let sync = sync_payload(&proposed, &actor, "cells_link", false);
+    tx.commit().await?;
+
+    let result = internal(
+        app,
+        reqwest::Method::POST,
+        "/sync/reconcile",
+        Some(&sync),
+        Some(&op.to_string()),
+    )
+    .await?;
+    if !result.as_object().is_some_and(|v| v.len() == 2)
+        || result["revision"].as_i64() != Some(proposed.revision)
+        || !matches!(result["status"].as_str(), Some("committed" | "cancelled"))
+    {
+        return Err(Error::conflict(
+            "Accounts did not confirm the exact pending Cell link.",
+        ));
+    }
+    let committed = result["status"] == "committed";
+    let mut tx = app.db.begin().await?;
+    let row = sqlx::query(
+        "SELECT state,revision,pending_operation FROM interfaces WHERE interface_id=$1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(Error::missing)?;
+    let operation=sqlx::query("SELECT actor_uuid,target_id,action,is_creation,rotates_secret,proposed_state,response_cipher FROM operations WHERE id=$1 FOR UPDATE")
+        .bind(op).fetch_optional(&mut *tx).await?.ok_or_else(||Error::conflict("The pending Interface operation changed."))?;
+    let same = operation.get::<String, _>("actor_uuid") == actor
+        && operation.get::<String, _>("target_id") == id
+        && operation.get::<String, _>("action") == "cells_link"
+        && !operation.get::<bool, _>("is_creation")
+        && !operation.get::<bool, _>("rotates_secret")
+        && operation.get::<Value, _>("proposed_state") == serde_json::to_value(&proposed)?;
+    if !same {
+        return Err(Error::conflict("The pending Interface operation changed."));
+    }
+    let saved: Option<String> = operation.get("response_cipher");
+    if row.get::<Option<Uuid>, _>("pending_operation") != Some(op) {
+        // A concurrent normal resume may already have completed this exact
+        // operation. Never infer a cancellation from missing state.
+        let Some(saved) = saved else {
+            return Err(Error::conflict("The pending Interface operation changed."));
+        };
+        let value = app.unseal(&saved)?;
+        if (committed && value != json!({"interface":proposed}))
+            || (!committed && value != json!({"cell_link_cancelled":true}))
+        {
+            return Err(Error::conflict("The pending Interface result changed."));
+        }
+        tx.commit().await?;
+        return Ok(());
+    }
+    let observed: Interface = serde_json::from_value(row.get::<Value, _>("state"))?;
+    if saved.is_some()
+        || row.get::<i64, _>("revision") != revision
+        || serde_json::to_value(observed)? != serde_json::to_value(&current)?
+    {
+        return Err(Error::conflict("The pending Interface operation changed."));
+    }
+    let response = if committed {
+        sqlx::query("UPDATE interfaces SET state=$2,revision=$3,pending_operation=NULL,updated_at=now() WHERE interface_id=$1 AND pending_operation=$4")
+            .bind(id).bind(serde_json::to_value(&proposed)?).bind(proposed.revision).bind(op).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO events(interface_id,actor_uuid,action,detail) VALUES($1,$2,'cells_link',$3)")
+            .bind(id).bind(&actor).bind(json!({"revision":proposed.revision})).execute(&mut *tx).await?;
+        json!({"interface":proposed})
+    } else {
+        sqlx::query("UPDATE interfaces SET pending_operation=NULL WHERE interface_id=$1 AND pending_operation=$2")
+            .bind(id).bind(op).execute(&mut *tx).await?;
+        json!({"cell_link_cancelled":true})
+    };
+    sqlx::query("UPDATE operations SET response_cipher=$2 WHERE id=$1 AND response_cipher IS NULL")
+        .bind(op)
+        .bind(app.seal(&response)?)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// A new selection may advance past a lost older Cell-link operation. Only the
+/// service-authenticated link path calls this; unrelated updates stay pending.
+pub(crate) async fn reconcile_older_pending_cell_link(
+    app: &App,
+    id: &str,
+    new_generation: i64,
+) -> Result<()> {
+    let pending:Option<(String,Value)>=sqlx::query_as("SELECT o.action,o.proposed_state FROM interfaces i JOIN operations o ON o.id=i.pending_operation WHERE i.interface_id=$1")
+        .bind(id).fetch_optional(&app.db).await?;
+    let Some((action, value)) = pending else {
+        return Ok(());
+    };
+    if action != "cells_link" {
+        return Ok(());
+    }
+    let proposed: Interface = serde_json::from_value(value)?;
+    let Some(binding) = proposed.cell_broker else {
+        return Err(Error::conflict(
+            "The pending Cell link requires operator reconciliation.",
+        ));
+    };
+    if new_generation <= binding.generation {
+        return Ok(());
+    }
+    reconcile_pending_cell_link(
+        app,
+        id,
+        &binding.cell_id,
+        &binding.callback_url,
+        binding.generation,
+    )
+    .await
+}
+
+#[cfg(test)]
+mod cell_broker_security_tests {
+    use super::*;
+    #[test]
+    fn linking_requires_the_dedicated_service_credential() {
+        let mut headers = HeaderMap::new();
+        assert!(require_cells_link_service(None, &headers).is_err());
+        assert!(require_cells_link_service(Some("expected-test-secret"), &headers).is_err());
+        headers.insert(
+            "x-cells-service-authorization",
+            "Bearer wrong".parse().unwrap(),
+        );
+        assert!(require_cells_link_service(Some("expected-test-secret"), &headers).is_err());
+        headers.insert(
+            "x-cells-service-authorization",
+            "Bearer expected-test-secret".parse().unwrap(),
+        );
+        assert!(require_cells_link_service(Some("expected-test-secret"), &headers).is_ok());
+        assert!(require_cells_link_service(None, &headers).is_err());
+    }
+    #[test]
+    fn relinking_cannot_restore_a_removed_origin() {
+        let requested = vec!["https://app.example".to_owned()];
+        assert!(require_existing_origins(&requested, &requested).is_ok());
+        assert!(require_existing_origins(&requested, &[]).is_err());
+    }
 }
 
 async fn cells_link(
@@ -639,8 +1207,9 @@ async fn cells_link(
     headers: HeaderMap,
     Json(b): Json<Value>,
 ) -> Result<Json<Value>> {
+    require_cells_link_service(app.config.cells_link_token.as_deref(), &headers)?;
     let a = actor(&app, &headers).await?;
-    let mut i = owned(&app, &id, &a).await?;
+    owned(&app, &id, &a).await?;
     if let Some(mut v) = replay(&app, &a, &headers, &id, "cells_link", &b).await? {
         v["cell_id"] = b["cell_id"].clone();
         v["callback_url"] = b["callback_url"].clone();
@@ -648,6 +1217,10 @@ async fn cells_link(
     }
     let cell_id = field(&b, "cell_id")?;
     let callback = field(&b, "callback_url")?;
+    let generation = b["generation"]
+        .as_i64()
+        .filter(|v| *v > 0)
+        .ok_or_else(|| Error::invalid("A positive Cell selection generation is required."))?;
     if cell_id.len() > 100
         || !cell_id
             .bytes()
@@ -656,16 +1229,26 @@ async fn cells_link(
         return Err(Error::invalid("Invalid Cell ID."));
     }
     http_url(callback, true).map_err(Error::invalid)?;
+    reconcile_older_pending_cell_link(&app, &id, generation).await?;
+    let mut i = owned(&app, &id, &a).await?;
+    let next = silicon_interfaces_core::CellBroker {
+        cell_id: cell_id.into(),
+        callback_url: callback.into(),
+        generation,
+        active: true,
+    };
+    if !next.succeeds(i.cell_broker.as_ref()) {
+        return Err(Error::conflict(
+            "This Cell selection is stale. Reload the current selection.",
+        ));
+    }
+    i.cell_broker = Some(next);
     let origins: Vec<String> =
         serde_json::from_value(b.get("allowed_origins").cloned().unwrap_or(json!([])))?;
     if !i.redirect_uris.iter().any(|u| u == callback) {
         i.redirect_uris.push(callback.into());
     }
-    for origin in origins {
-        if !i.allowed_origins.contains(&origin) {
-            i.allowed_origins.push(origin);
-        }
-    }
+    require_existing_origins(&origins, &i.allowed_origins)?;
     i.revision += 1;
     i.validate().map_err(Error::invalid)?;
     let mut response = mutate(&app, &a, &headers, &id, "cells_link", &b, i, false, false).await?;
@@ -674,9 +1257,128 @@ async fn cells_link(
     Ok(Json(response))
 }
 
+/// Service-only unlink. Exact binding CAS and retained generation prevent an
+/// old cleanup from disabling a newer Cell, even after an uncertain response.
+pub(crate) async fn cells_unlink(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(b): Json<Value>,
+) -> Result<Json<Value>> {
+    require_cells_link_service(app.config.cells_link_token.as_deref(), &headers)?;
+    let mut i = load(&app, &id).await?;
+    let actor_uuid = i
+        .created_by
+        .as_deref()
+        .or_else(|| i.creators.first().map(|a| a.uuid.as_str()))
+        .ok_or_else(Error::forbidden)?;
+    let actor = Account {
+        uuid: actor_uuid.to_owned(),
+        id: "silicon-cells".into(),
+        display_name: "Silicon Cells".into(),
+        pfp_url: None,
+        publishing: Default::default(),
+        publishing_error: None,
+        app_audience: CELL_CLEANUP_AUDIENCE.into(),
+    };
+    if let Some(result) = replay(&app, &actor, &headers, &id, "cells_unlink", &b).await? {
+        let revision = result["interface"]["revision"]
+            .as_i64()
+            .filter(|r| *r > 0)
+            .ok_or_else(|| Error::invalid("The unlink receipt is invalid."))?;
+        return Ok(Json(json!({"status":"unlinked","revision":revision})));
+    }
+    if !b.as_object().is_some_and(|v| {
+        v.len() == 4
+            && [
+                "cell_id",
+                "callback_url",
+                "current_generation",
+                "tombstone_generation",
+            ]
+            .iter()
+            .all(|key| v.contains_key(*key))
+    }) {
+        return Err(Error::invalid("Expected the exact Cell unlink binding."));
+    }
+    let cell_id = field(&b, "cell_id")?;
+    let callback = field(&b, "callback_url")?;
+    let current = b["current_generation"]
+        .as_i64()
+        .filter(|g| *g > 0)
+        .ok_or_else(|| Error::invalid("A positive current generation is required."))?;
+    let tombstone = b["tombstone_generation"]
+        .as_i64()
+        .filter(|g| current.checked_add(1) == Some(*g))
+        .ok_or_else(|| Error::invalid("The tombstone must advance the generation by one."))?;
+    reconcile_pending_cell_link(&app, &id, cell_id, callback, current).await?;
+    i = load(&app, &id).await?;
+    let pending: bool = sqlx::query_scalar(
+        "SELECT pending_operation IS NOT NULL FROM interfaces WHERE interface_id=$1",
+    )
+    .bind(&id)
+    .fetch_one(&app.db)
+    .await?;
+    if let Some(previous) = i.cell_broker.as_ref() {
+        if previous.generation > tombstone
+            || (!previous.active
+                && previous.generation == tombstone
+                && previous.cell_id == cell_id
+                && previous.callback_url == callback)
+        {
+            if pending {
+                return Err(Error::conflict("An interface update is still pending."));
+            }
+            let status = if previous.generation > tombstone {
+                "superseded"
+            } else {
+                "unlinked"
+            };
+            return Ok(Json(json!({"status":status,"revision":i.revision})));
+        }
+        if previous.cell_id != cell_id
+            || previous.callback_url != callback
+            || previous.generation != current
+            || !previous.active
+        {
+            return Err(Error::conflict(
+                "The Cell binding changed; do not unlink a newer selection.",
+            ));
+        }
+    }
+    i.cell_broker = Some(silicon_interfaces_core::CellBroker {
+        cell_id: cell_id.into(),
+        callback_url: callback.into(),
+        generation: tombstone,
+        active: false,
+    });
+    // The same selected callback is reserved for the Cell broker, never a frontend destination.
+    i.redirect_uris.retain(|uri| uri != callback);
+    i.revision += 1;
+    i.validate().map_err(Error::invalid)?;
+    let result = mutate(
+        &app,
+        &actor,
+        &headers,
+        &id,
+        "cells_unlink",
+        &b,
+        i,
+        false,
+        false,
+    )
+    .await?;
+    let revision = result["interface"]["revision"]
+        .as_i64()
+        .filter(|r| *r > 0)
+        .ok_or_else(|| Error::invalid("The unlink receipt is invalid."))?;
+    Ok(Json(json!({"status":"unlinked","revision":revision})))
+}
+
 async fn management_view(app: &App, i: &Interface, a: &Account) -> Result<Value> {
     let pending=sqlx::query("SELECT o.action,o.actor_uuid FROM interfaces i JOIN operations o ON i.pending_operation=o.id WHERE i.interface_id=$1").bind(&i.interface_id).fetch_optional(&app.db).await?;
     let mut v = serde_json::to_value(i)?;
+    v["permissions"] = json!({"read":i.permits(a,Permission::Read),"edit":i.permits(a,Permission::Edit),"publish":i.permits(a,Permission::Publish),"manage":i.permits(a,Permission::Manage)});
     v["pending_operation"]=pending.map(|r|json!({"action":r.get::<String,_>("action"),"can_resume":r.get::<String,_>("actor_uuid")==a.uuid})).unwrap_or(Value::Null);
     Ok(v)
 }
@@ -697,7 +1399,7 @@ pub async fn resume_operation(app: &App, a: &Account, id: &str, key: &str) -> Re
         .bind(format!("resume:{}:{key}", a.uuid))
         .execute(&mut *tx)
         .await?;
-    lock_owned(&mut tx, id, a).await?;
+    let current = lock_owned(&mut tx, id, a).await?;
     let receipt = sqlx::query(
         "SELECT target_id,operation_id FROM operation_resumes WHERE actor_uuid=$1 AND key=$2",
     )
@@ -736,8 +1438,9 @@ pub async fn resume_operation(app: &App, a: &Account, id: &str, key: &str) -> Re
             "The creator who started this save must resume it.",
         ));
     }
+    require_operation(&current, a, &row.get::<String, _>("action"))?;
     if let Some(saved) = row.get::<Option<String>, _>("response_cipher") {
-        let response = app.unseal(&saved)?;
+        let response = operation_response(app, &saved)?;
         tx.commit().await?;
         return Ok(response);
     }

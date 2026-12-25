@@ -11,12 +11,43 @@ async fn sync(
     Json(body): Json<Value>,
 ) -> Response {
     let key = headers["Idempotency-Key"].to_str().unwrap().to_owned();
-    let value=mock.receipts.lock().await.entry(key).or_insert_with(||json!({"interface_id":body["interface_id"],"revision":body["revision"],"kind":body["kind"],"interface_secret":"local-test-secret"})).clone();
     let failure = mock.failure.swap(0, Ordering::SeqCst);
+    if failure == 504 {
+        return (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(json!({"error":{"code":"dependency_unavailable"}})),
+        )
+            .into_response();
+    }
+    let value=mock.receipts.lock().await.entry(key).or_insert_with(||json!({"interface_id":body["interface_id"],"revision":body["revision"],"kind":body["kind"],"interface_secret":"local-test-secret"})).clone();
+    if value == json!({"cancelled":true}) {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error":{"code":"interface_sync_cancelled"}})),
+        )
+            .into_response();
+    }
     if failure != 0 {
         return (StatusCode::from_u16(failure).unwrap(),Json(json!({"error":{"code":if failure==409{"idempotency_result_unavailable"}else{"dependency_unavailable"},"message":"Simulated lost result"}}))).into_response();
     }
     Json(value).into_response()
+}
+async fn reconcile_sync(
+    State(mock): State<Upstream>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let key = headers["Idempotency-Key"].to_str().unwrap().to_owned();
+    let mut receipts = mock.receipts.lock().await;
+    let status = match receipts.get(&key) {
+        Some(value) if *value == json!({"cancelled":true}) => "cancelled",
+        Some(_) => "committed",
+        None => {
+            receipts.insert(key, json!({"cancelled":true}));
+            "cancelled"
+        }
+    };
+    Json(json!({"status":status,"revision":body["revision"]})).into_response()
 }
 async fn setup(failure: u16) -> (App, Upstream, tokio::task::JoinHandle<()>, PgPool, String) {
     let admin_url = std::env::var("INTERFACES_TEST_ADMIN_URL")
@@ -39,14 +70,20 @@ async fn setup(failure: u16) -> (App, Upstream, tokio::task::JoinHandle<()>, PgP
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let router = Router::new()
         .route("/v1/internal/interfaces/sync", post(sync))
+        .route(
+            "/v1/internal/interfaces/sync/reconcile",
+            post(reconcile_sync),
+        )
         .with_state(mock.clone());
     let task = tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
     });
     let config = Config {
+        organizations_url: None,
         allow_local_urls: true,
         accounts_url: origin.clone(),
         internal_token: "test-only".into(),
+        cells_link_token: Some("test-only-cells-link-token-32-bytes".into()),
         public_url: "http://localhost".into(),
         data_dir: std::env::temp_dir(),
         upload_quota_bytes: 1024 * 1024 * 1024,
@@ -64,6 +101,9 @@ async fn setup(failure: u16) -> (App, Upstream, tokio::task::JoinHandle<()>, PgP
 }
 fn actor_fixture() -> Account {
     Account {
+        publishing: Default::default(),
+        publishing_error: None,
+        app_audience: String::new(),
         uuid: Uuid::new_v4().to_string(),
         id: "c:fixture".into(),
         display_name: "Fixture".into(),
@@ -78,6 +118,309 @@ fn headers() -> HeaderMap {
     h.insert("Idempotency-Key", "test-request".parse().unwrap());
     h
 }
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; run with INTERFACES_TEST_ADMIN_URL and --ignored"]
+async fn service_unlink_reconciles_exact_pending_link_and_fences_stale_retry() {
+    for failure in [503, 504] {
+        let (app, mock, task, admin, name) = setup(0).await;
+        let actor = actor_fixture();
+        let initial = proposed(&actor);
+        let mut create = HeaderMap::new();
+        create.insert("Idempotency-Key", "create-fixture".parse().unwrap());
+        registry::mutate(
+            &app,
+            &actor,
+            &create,
+            &initial.interface_id,
+            "create",
+            &json!({"name":"fixture"}),
+            initial.clone(),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        let callback = "https://one.cells.example/interface-auth/callback";
+        let mut link = initial.clone();
+        link.revision += 1;
+        link.redirect_uris.push(callback.into());
+        link.cell_broker = Some(CellBroker {
+            cell_id: "one".into(),
+            callback_url: callback.into(),
+            generation: 1,
+            active: true,
+        });
+        let mut original = HeaderMap::new();
+        original.insert("Idempotency-Key", "original-cells-link".parse().unwrap());
+        let original_body =
+            json!({"cell_id":"one","callback_url":callback,"generation":1,"allowed_origins":[]});
+        mock.failure.store(failure, Ordering::SeqCst);
+        assert!(
+            registry::mutate(
+                &app,
+                &actor,
+                &original,
+                &link.interface_id,
+                "cells_link",
+                &original_body,
+                link.clone(),
+                false,
+                false
+            )
+            .await
+            .is_err()
+        );
+        let op: Uuid =
+            sqlx::query_scalar("SELECT pending_operation FROM interfaces WHERE interface_id=$1")
+                .bind(&link.interface_id)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        // Service-only unlink does not need the original creator's bearer.
+        let mut unlink = HeaderMap::new();
+        unlink.insert("Idempotency-Key", "cleanup".parse().unwrap());
+        unlink.insert(
+            "x-cells-service-authorization",
+            "Bearer test-only-cells-link-token-32-bytes"
+                .parse()
+                .unwrap(),
+        );
+        let body = json!({"cell_id":"one","callback_url":callback,"current_generation":1,"tombstone_generation":2});
+        let result = registry::cells_unlink(
+            State(app.clone()),
+            Path(link.interface_id.clone()),
+            unlink,
+            Json(body),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(result["status"], "unlinked");
+        let current = load(&app, &link.interface_id).await.unwrap();
+        assert_eq!(current.cell_broker.as_ref().unwrap().generation, 2);
+        assert!(!current.cell_broker.as_ref().unwrap().active);
+        if failure == 504 {
+            assert_eq!(
+                mock.receipts.lock().await.get(&op.to_string()),
+                Some(&json!({"cancelled":true}))
+            );
+            let stale = registry::mutate(
+                &app,
+                &actor,
+                &original,
+                &link.interface_id,
+                "cells_link",
+                &original_body,
+                link.clone(),
+                false,
+                false,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(stale.status, StatusCode::CONFLICT);
+        }
+        cleanup(app, task, admin, name).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; run with INTERFACES_TEST_ADMIN_URL and --ignored"]
+async fn newer_selection_recovers_only_older_pending_cell_link() {
+    for failure in [503, 504] {
+        let (app, mock, task, admin, name) = setup(0).await;
+        let actor = actor_fixture();
+        let initial = proposed(&actor);
+        let mut create = HeaderMap::new();
+        create.insert("Idempotency-Key", "create-fixture".parse().unwrap());
+        registry::mutate(
+            &app,
+            &actor,
+            &create,
+            &initial.interface_id,
+            "create",
+            &json!({"name":"fixture"}),
+            initial.clone(),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        let mut old = initial.clone();
+        old.revision += 1;
+        let old_callback = "https://one.cells.example/interface-auth/callback";
+        old.redirect_uris.push(old_callback.into());
+        old.cell_broker = Some(CellBroker {
+            cell_id: "one".into(),
+            callback_url: old_callback.into(),
+            generation: 1,
+            active: true,
+        });
+        let mut first = HeaderMap::new();
+        first.insert("Idempotency-Key", "old-link".parse().unwrap());
+        let body = json!({"cell_id":"one","callback_url":old_callback,"generation":1});
+        mock.failure.store(failure, Ordering::SeqCst);
+        assert!(
+            registry::mutate(
+                &app,
+                &actor,
+                &first,
+                &old.interface_id,
+                "cells_link",
+                &body,
+                old.clone(),
+                false,
+                false
+            )
+            .await
+            .is_err()
+        );
+        // Same/lower generations never trigger cancellation or recovery.
+        registry::reconcile_older_pending_cell_link(&app, &old.interface_id, 1)
+            .await
+            .unwrap();
+        let pending: bool = sqlx::query_scalar(
+            "SELECT pending_operation IS NOT NULL FROM interfaces WHERE interface_id=$1",
+        )
+        .bind(&old.interface_id)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        assert!(pending);
+        registry::reconcile_older_pending_cell_link(&app, &old.interface_id, 2)
+            .await
+            .unwrap();
+        let mut next = load(&app, &old.interface_id).await.unwrap();
+        next.revision += 1;
+        let callback = "https://two.cells.example/interface-auth/callback";
+        next.redirect_uris.push(callback.into());
+        next.cell_broker = Some(CellBroker {
+            cell_id: "two".into(),
+            callback_url: callback.into(),
+            generation: 2,
+            active: true,
+        });
+        let mut second = HeaderMap::new();
+        second.insert("Idempotency-Key", "new-link".parse().unwrap());
+        registry::mutate(
+            &app,
+            &actor,
+            &second,
+            &next.interface_id,
+            "cells_link",
+            &json!({"cell_id":"two","callback_url":callback,"generation":2}),
+            next.clone(),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            load(&app, &next.interface_id)
+                .await
+                .unwrap()
+                .cell_broker
+                .unwrap()
+                .cell_id,
+            "two"
+        );
+        if failure == 504 {
+            assert_eq!(
+                registry::mutate(
+                    &app,
+                    &actor,
+                    &first,
+                    &old.interface_id,
+                    "cells_link",
+                    &body,
+                    old.clone(),
+                    false,
+                    false
+                )
+                .await
+                .unwrap_err()
+                .status,
+                StatusCode::CONFLICT
+            );
+        }
+        cleanup(app, task, admin, name).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; run with INTERFACES_TEST_ADMIN_URL and --ignored"]
+async fn unlink_rejection_retains_exact_pending_operation_for_retry() {
+    let (app, mock, task, admin, name) = setup(0).await;
+    let actor = actor_fixture();
+    let callback = "https://one.cells.example/interface-auth/callback";
+    let mut initial = proposed(&actor);
+    initial.redirect_uris.push(callback.into());
+    initial.cell_broker = Some(CellBroker {
+        cell_id: "one".into(),
+        callback_url: callback.into(),
+        generation: 1,
+        active: true,
+    });
+    registry::mutate(
+        &app,
+        &actor,
+        &headers(),
+        &initial.interface_id,
+        "create",
+        &json!({"name":"fixture"}),
+        initial.clone(),
+        true,
+        false,
+    )
+    .await
+    .unwrap();
+    let mut unlink = HeaderMap::new();
+    unlink.insert("Idempotency-Key", "cleanup-rejection".parse().unwrap());
+    unlink.insert(
+        "x-cells-service-authorization",
+        "Bearer test-only-cells-link-token-32-bytes"
+            .parse()
+            .unwrap(),
+    );
+    let body = json!({"cell_id":"one","callback_url":callback,"current_generation":1,"tombstone_generation":2});
+    // The mock records the effect before returning 403, representing an
+    // uncertain earlier success followed by a rejected retry.
+    mock.failure.store(403, Ordering::SeqCst);
+    assert!(
+        registry::cells_unlink(
+            State(app.clone()),
+            Path(initial.interface_id.clone()),
+            unlink.clone(),
+            Json(body.clone())
+        )
+        .await
+        .is_err()
+    );
+    let pending: Uuid =
+        sqlx::query_scalar("SELECT pending_operation FROM interfaces WHERE interface_id=$1")
+            .bind(&initial.interface_id)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+    assert!(
+        mock.receipts
+            .lock()
+            .await
+            .contains_key(&pending.to_string())
+    );
+    let result = registry::cells_unlink(
+        State(app.clone()),
+        Path(initial.interface_id.clone()),
+        unlink,
+        Json(body),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(result["status"], "unlinked");
+    assert_eq!(mock.receipts.lock().await.len(), 2); // creation plus one unlink operation
+    cleanup(app, task, admin, name).await;
+}
 async fn cleanup(app: App, task: tokio::task::JoinHandle<()>, admin: PgPool, name: String) {
     task.abort();
     app.db.close().await;
@@ -86,6 +429,195 @@ async fn cleanup(app: App, task: tokio::task::JoinHandle<()>, admin: PgPool, nam
         .await
         .unwrap();
     admin.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; run with INTERFACES_TEST_ADMIN_URL and --ignored"]
+async fn cell_unlink_recovers_uncertain_sync_and_cannot_remove_newer_binding() {
+    let (app, mock, task, admin, name) = setup(0).await;
+    let actor = actor_fixture();
+    let callback = "https://one.cells.example/interface-auth/callback";
+    let mut i = proposed(&actor);
+    i.redirect_uris.push(callback.into());
+    i.cell_broker = Some(CellBroker {
+        cell_id: "one".into(),
+        callback_url: callback.into(),
+        generation: 1,
+        active: true,
+    });
+    registry::mutate(
+        &app,
+        &actor,
+        &headers(),
+        &i.interface_id,
+        "create",
+        &json!({"name":"fixture"}),
+        i.clone(),
+        true,
+        false,
+    )
+    .await
+    .unwrap();
+    let mut h = HeaderMap::new();
+    h.insert("Idempotency-Key", "unlink-operation".parse().unwrap());
+    let body = json!({"cell_id":"one","callback_url":callback,"current_generation":1,"tombstone_generation":2});
+    assert_eq!(
+        registry::cells_unlink(
+            State(app.clone()),
+            Path(i.interface_id.clone()),
+            h.clone(),
+            Json(body.clone())
+        )
+        .await
+        .unwrap_err()
+        .status,
+        StatusCode::FORBIDDEN
+    );
+    h.insert(
+        "x-cells-service-authorization",
+        "Bearer test-only-cells-link-token-32-bytes"
+            .parse()
+            .unwrap(),
+    );
+    mock.failure.store(503, Ordering::SeqCst);
+    assert_eq!(
+        registry::cells_unlink(
+            State(app.clone()),
+            Path(i.interface_id.clone()),
+            h.clone(),
+            Json(body.clone())
+        )
+        .await
+        .unwrap_err()
+        .status,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let unlinked = registry::cells_unlink(
+        State(app.clone()),
+        Path(i.interface_id.clone()),
+        h.clone(),
+        Json(body.clone()),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(unlinked["status"], "unlinked");
+    assert_eq!(
+        registry::cells_unlink(
+            State(app.clone()),
+            Path(i.interface_id.clone()),
+            h.clone(),
+            Json(body.clone())
+        )
+        .await
+        .unwrap()
+        .0,
+        unlinked
+    );
+    let mut newer = load(&app, &i.interface_id).await.unwrap();
+    assert!(!newer.cell_broker.as_ref().unwrap().active);
+    newer.revision += 1;
+    newer
+        .redirect_uris
+        .push("https://two.cells.example/interface-auth/callback".into());
+    newer.cell_broker = Some(CellBroker {
+        cell_id: "two".into(),
+        callback_url: "https://two.cells.example/interface-auth/callback".into(),
+        generation: 3,
+        active: true,
+    });
+    let mut next_headers = HeaderMap::new();
+    next_headers.insert("Idempotency-Key", "select-newer".parse().unwrap());
+    registry::mutate(
+        &app,
+        &actor,
+        &next_headers,
+        &newer.interface_id,
+        "cells_link",
+        &json!({"selection":"two"}),
+        newer.clone(),
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    h.insert("Idempotency-Key", "unlink-stale-retry".parse().unwrap());
+    assert_eq!(
+        registry::cells_unlink(
+            State(app.clone()),
+            Path(i.interface_id.clone()),
+            h,
+            Json(body)
+        )
+        .await
+        .unwrap()
+        .0["status"],
+        "superseded"
+    );
+    assert_eq!(
+        load(&app, &i.interface_id)
+            .await
+            .unwrap()
+            .cell_broker
+            .unwrap()
+            .cell_id,
+        "two"
+    );
+    // Cleanup can arrive before the first link. It must still synchronize a
+    // tombstone, otherwise that delayed link could later become current.
+    let mut never_linked = proposed(&actor);
+    never_linked.interface_id = "never-linked".into();
+    let mut create = HeaderMap::new();
+    create.insert("Idempotency-Key", "create-never-linked".parse().unwrap());
+    registry::mutate(
+        &app,
+        &actor,
+        &create,
+        &never_linked.interface_id,
+        "create",
+        &json!({"name":"never"}),
+        never_linked.clone(),
+        true,
+        false,
+    )
+    .await
+    .unwrap();
+    let mut unlink = HeaderMap::new();
+    unlink.insert("Idempotency-Key", "unlink-never-linked".parse().unwrap());
+    unlink.insert(
+        "x-cells-service-authorization",
+        "Bearer test-only-cells-link-token-32-bytes"
+            .parse()
+            .unwrap(),
+    );
+    let body = json!({"cell_id":"one","callback_url":callback,"current_generation":1,"tombstone_generation":2});
+    assert_eq!(
+        registry::cells_unlink(
+            State(app.clone()),
+            Path(never_linked.interface_id.clone()),
+            unlink,
+            Json(body)
+        )
+        .await
+        .unwrap()
+        .0["status"],
+        "unlinked"
+    );
+    let saved = load(&app, &never_linked.interface_id)
+        .await
+        .unwrap()
+        .cell_broker
+        .unwrap();
+    assert!(!saved.active);
+    assert_eq!(saved.generation, 2);
+    let delayed = CellBroker {
+        cell_id: "one".into(),
+        callback_url: callback.into(),
+        generation: 1,
+        active: true,
+    };
+    assert!(!delayed.succeeds(Some(&saved)));
+    cleanup(app, task, admin, name).await;
 }
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL; run with INTERFACES_TEST_ADMIN_URL and --ignored"]
@@ -537,5 +1069,86 @@ async fn public_catalog_filters_drafts_and_paginates_literal_search() {
             .status,
         StatusCode::UNPROCESSABLE_ENTITY
     );
+    cleanup(app, task, admin, name).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; run with INTERFACES_TEST_ADMIN_URL and --ignored"]
+async fn organization_drafts_do_not_leak_credentials_and_replays_recheck_roles() {
+    let (app, mock, task, admin, name) = setup(0).await;
+    let mut author = actor_fixture();
+    author.publishing=serde_json::from_value(json!({"account_uuid":author.uuid,"organizations":[{"org_id":"example","name":"Example","admin":false,"teams":["drafts"],"permissions":{"interfaces":["create"]}}]})).unwrap();
+    let mut i = proposed(&author);
+    i.organization_id = Some("example".into());
+    i.organization_name = Some("Example".into());
+    i.organization_access = ResourcePolicy::for_creator(&author.uuid);
+    i.visibility = "private".into();
+    i.created_by = Some(author.uuid.clone());
+    let request = json!({"organization_id":"example"});
+    let h = headers();
+    let result = registry::mutate(
+        &app,
+        &author,
+        &h,
+        &i.interface_id,
+        "create",
+        &request,
+        i.clone(),
+        true,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(result.get("interface_secret").is_none());
+    assert!(i.permits(&author, Permission::Edit));
+    assert!(!i.permits(&author, Permission::Publish));
+    let mut published = i.clone();
+    published.revision += 1;
+    published.published = true;
+    assert_eq!(
+        registry::mutate(
+            &app,
+            &author,
+            &h,
+            &i.interface_id,
+            "publish",
+            &json!({}),
+            published.clone(),
+            false,
+            false
+        )
+        .await
+        .unwrap_err()
+        .status,
+        StatusCode::FORBIDDEN
+    );
+    let mut member = actor_fixture();
+    member.publishing=serde_json::from_value(json!({"account_uuid":member.uuid,"organizations":[{"org_id":"example","name":"Example","admin":false,"teams":[],"permissions":{"interfaces":[]}}]})).unwrap();
+    assert!(!i.visible(Some(&member)));
+    assert!(published.visible(Some(&member)));
+    assert!(!published.visible(None));
+    published.organization_access.audience.exclude.insert(
+        silicon_publishing_policy::Subject::Account(member.uuid.clone()),
+    );
+    assert!(!published.visible(Some(&member)));
+    author.publishing.organizations.clear();
+    assert_eq!(
+        registry::mutate(
+            &app,
+            &author,
+            &h,
+            &i.interface_id,
+            "create",
+            &request,
+            i.clone(),
+            true,
+            false
+        )
+        .await
+        .unwrap_err()
+        .status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(mock.receipts.lock().await.len(), 1);
     cleanup(app, task, admin, name).await;
 }

@@ -2513,7 +2513,7 @@ dependencies = [
 
 [[package]]
 name = "silicon-accounts-client"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -2540,7 +2540,9 @@ dependencies = [
  "anyhow",
  "clap",
  "reqwest",
+ "serde",
  "serde_json",
+ "silicon-accounts-client",
  "silicon-interfaces-client",
  "tokio",
  "uuid",
@@ -2560,6 +2562,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "silicon-publishing-policy",
  "url",
 ]
 
@@ -2580,7 +2583,9 @@ dependencies = [
  "sha2 0.10.9",
  "silicon-accounts-client",
  "silicon-interfaces-core",
+ "silicon-publishing-policy",
  "sqlx",
+ "subtle",
  "tokio",
  "tokio-util",
  "tower-http 0.7.1",
@@ -2588,6 +2593,15 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "silicon-publishing-policy"
+version = "0.1.0"
+dependencies = [
+ "reqwest",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
