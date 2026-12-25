@@ -40,10 +40,12 @@ the Cells migration-capable updater is a separate release gate.
    PostgreSQL, upload data, a full temporary backup, operating system and
    headroom. Monitor both quota and actual free disk. All API replicas must
    share the same persistent upload directory; this stack runs **one** replica.
-4. Test changes, freeze exact Interfaces and official Accounts source revisions,
-   compile the ARM64 API against the matching Accounts client with migration
-   files through 0007, and independently verify upstream Node 24.21.0 and Caddy
-   2.11.7 archive checksums. Keep a record of the source/build relationship:
+4. Test changes, freeze the exact Interfaces source revision, and compile the
+   ARM64 API with `--locked` and the migration files. The Accounts client comes
+   from crates.io at the version in `Cargo.lock`; for `--accounts-revision`, pass
+   the commit in that package's `.cargo_vcs_info.json`. Independently verify
+   upstream Node 24.21.0 and Caddy 2.11.7 archive checksums. Keep a record of the
+   source/build relationship:
    `package.py` checks the supplied input checksums and records revision IDs,
    but does not itself prove which source produced a binary.
 
