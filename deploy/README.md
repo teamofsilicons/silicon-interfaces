@@ -1,5 +1,41 @@
 # Production release preparation
 
+Last updated: 2026-12-26
+
+## What this is
+
+The tools that put the backend and the catalog on their own AWS server, and back it
+up. A person runs them; nothing here runs by itself except the daily backup.
+
+| File | What it does |
+| --- | --- |
+| `stack.json` | The AWS server, disk, fixed IP, permissions and backup bucket |
+| `package.py` | Packs the built backend, Node, Caddy and the site into one release file with checksums |
+| `install.py` | Runs on the server: checks the release, backs up, installs, starts and checks the services |
+| `backup.py` | Saves the database, then the uploaded files, then a list of checksums |
+| `dns.py` | Shows, and with `--apply` adds, the two DNS records. It changes no other record |
+
+**How it runs:** Caddy receives HTTPS and passes requests to the backend on port 8670
+and the catalog on port 8671. Both listen only on the server itself.
+
+**Test:** `cd deploy && python3 -m unittest`. The tests touch no AWS or DNS.
+
+**Addresses:** in `install.py` (the names Caddy answers to), `dns.py` and the outputs
+of `stack.json`.
+
+**Where data is kept:** the database and uploaded files on the server's disk, and
+backups in the stack's bucket. Secrets are in AWS Secrets Manager; the server's copy
+is in `/etc/silicon-interfaces`, readable only by root.
+
+**Things that surprise people:**
+
+- A backup without its checksum list is incomplete. Do not restore from it.
+- The installer never goes back by itself. After a failed upgrade, read "Backups and
+  recovery" before doing anything.
+- After adding a database migration, also raise the list that `install.py` checks.
+
+The rest of this file is the full procedure.
+
 This directory prepares a **dedicated** ARM64 Amazon Linux 2023 host for the
 registry and public catalog. It is not evidence that a release has been
 installed. Accounts, Apps, Cells and Developer releases must be coordinated;
@@ -86,7 +122,7 @@ installer refuses to initialize a missing DB without it and refuses that flag
 when a DB already exists. On upgrade omit it. The installer validates the
 archive and secret structure, locks against simultaneous backups/installs,
 stops existing application writers before a pre-migration backup, starts the
-new API and catalog, requires successful migrations 1–7, takes an initial
+new API and catalog, requires successful migrations 1–8, takes an initial
 backup, then starts Caddy and the daily backup timer. The API, catalog and Caddy
 run as different unprivileged users. Caddy serves both public TLS names; app and
 database listeners remain private. It does not configure Accounts or the
