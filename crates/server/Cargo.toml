@@ -18,7 +18,7 @@ reqwest.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 axum = { version = "0.8", features = ["macros"] }
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "json", "uuid", "migrate", "macros", "tls-rustls-ring-native-roots"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "json", "uuid", "migrate", "macros", "tls-rustls-ring-native-roots"] }
 tower-http = { version = "0.7", features = ["trace"] }
 sha2 = "0.10"
 subtle = "2"
