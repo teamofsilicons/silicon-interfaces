@@ -208,11 +208,13 @@ await part("Both are removed and started again, with nothing kept", async () => 
 await part("At rest", async () => {
   await sleep(5000);
   const samples = (await host("idle")).output.trim().split("\n").map((l) => l.split(" "));
-  for (const copy of ["copy1", "copy2"]) {
+  const use = ["copy1", "copy2"].map((copy) => {
     const mine = samples.filter(([name]) => name.endsWith(copy));
-    const use = mine.map((s) => parseFloat(s.at(-1)));
-    console.log(`      ${copy} for two minutes: ${mine.at(-1)?.[1]} of memory, ${(use.reduce((a, b) => a + b, 0) / use.length).toFixed(2)} % of one processor (at most ${Math.max(...use)} %)`);
-  }
+    if (!mine.length) return `${copy} not measured`;
+    const memory = mine.map(([, used]) => used).sort((a, b) => parseFloat(b) - parseFloat(a))[0];
+    return `${copy} at most ${memory} of memory, ${(mine.reduce((sum, s) => sum + parseFloat(s.at(-1)), 0) / mine.length).toFixed(2)} % of one processor on average`;
+  });
+  console.log(`at rest for two minutes: ${use.join("; ")}`); // test.sh repeats this line
   const logs = (await host("logs 1")).output + (await host("logs 2")).output;
   const lines = logs.split("\n").filter((l) => l.trim());
   const json = (line) => { try { return !!JSON.parse(line); } catch { return false; } };
