@@ -7,16 +7,15 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use silicon_accounts_client::{AccountsClient, TokenResponse};
-use silicon_interfaces_client::{Client, Upload, encode};
+use silicon_interfaces_client::{Client, Upload, encode, endpoints};
 use std::{
+    collections::BTreeMap,
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
 };
 
 const APP_ID: &str = "silicon-interfaces";
-const API_URL: &str = "https://api.interfaces.teamofsilicons.com";
-const ACCOUNTS_URL: &str = "https://accounts.teamofsilicons.com";
 const SIGN_IN: &str =
     "silicon-accounts login --app silicon-interfaces | silicon-interfaces login --token-stdin";
 
@@ -44,7 +43,16 @@ CREATE AND MANAGE
 Commands that change an interface fill in its current revision. `silicon-interfaces request`
 calls any route; its --help lists them all. Output is JSON. An API error is printed as
 {\"error\":{\"code\",\"message\"}} and the command exits 1. The sign-in is saved in
-HOME/.interfaces/session.json (owner-only) and renewed automatically.";
+HOME/.interfaces/session.json (owner-only) and renewed automatically.
+
+YOUR OWN SERVERS
+  silicon-interfaces config set accounts-backend-url https://backend.accounts.example.com
+  silicon-interfaces config set interfaces-backend-url https://backend.interfaces.example.com
+  silicon-interfaces config show
+
+An address is taken from its flag (--accounts-backend-url), else the environment
+(SILICON_ACCOUNTS_BACKEND_URL), else the saved setting, else the default. Each Accounts backend
+has its own saved sign-in, and a token is only ever sent to the backends it was made for.";
 
 const ROUTES: &str = "\
 ROUTES (PATH may omit /v1/; ID is an interface_id; writes take a JSON --body)
@@ -81,10 +89,12 @@ Writes are sent with an Idempotency-Key. When an outcome is unknown, retry with 
 #[derive(Parser)]
 #[command(version, about = "Discover Silicon Interfaces, and create and manage your own", long_about = ABOUT)]
 struct Args {
-    #[arg(long, global = true, env = "INTERFACES_API_URL", default_value = API_URL)]
-    api_url: String,
-    #[arg(long, global = true, env = "ACCOUNTS_URL", default_value = ACCOUNTS_URL)]
-    accounts_url: String,
+    /// The Silicon Interfaces backend to use [env: SILICON_INTERFACES_BACKEND_URL].
+    #[arg(long, global = true, value_name = "URL")]
+    interfaces_backend_url: Option<String>,
+    /// The Silicon Accounts backend to sign in with [env: SILICON_ACCOUNTS_BACKEND_URL].
+    #[arg(long, global = true, value_name = "URL")]
+    accounts_backend_url: Option<String>,
     /// Directory holding .interfaces/, the saved sign-in (default: your home directory).
     #[arg(long, global = true, env = "SILICON_HOME")]
     home: Option<PathBuf>,
@@ -154,6 +164,11 @@ enum Command {
     },
     /// Sign out: revoke the saved sign-in at Silicon Accounts and delete it.
     Logout,
+    /// Show or save the addresses this tool uses, for an organization with its own servers.
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommand,
+    },
     /// Your account, interface-creation eligibility and pending creator invitations.
     Whoami,
     /// Search published interfaces by ID, name or description.
@@ -274,6 +289,26 @@ enum LoginCommand {
     Status,
 }
 
+#[derive(Subcommand)]
+enum ConfigCommand {
+    /// The addresses in use, and the ones saved here.
+    Show,
+    /// Save an address for this home.
+    Set {
+        #[arg(value_parser = SETTINGS)]
+        setting: String,
+        url: String,
+    },
+    /// Forget a saved address.
+    Unset {
+        #[arg(value_parser = SETTINGS)]
+        setting: String,
+    },
+}
+
+/// The addresses `config` can save.
+const SETTINGS: [&str; 2] = [endpoints::INTERFACES.setting, endpoints::ACCOUNTS.setting];
+
 #[derive(Debug, PartialEq)]
 enum Auth {
     Required,
@@ -310,7 +345,9 @@ fn plan(command: &Command) -> anyhow::Result<Option<Call>> {
     let page = |p: &Page| format!("limit={}&offset={}", p.limit, p.offset);
     use {Auth::*, Command as C, Method as M};
     Ok(Some(match command {
-        C::Accounts | C::Login { .. } | C::Logout | C::Upload { .. } => return Ok(None),
+        C::Accounts | C::Config { .. } | C::Login { .. } | C::Logout | C::Upload { .. } => {
+            return Ok(None);
+        }
         C::Whoami => call(M::GET, "me".into(), None, Required),
         C::Search { query, page: p } => call(
             M::GET,
@@ -503,14 +540,19 @@ fn plan(command: &Command) -> anyhow::Result<Option<Call>> {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
-    let api = Client::new(&args.api_url);
-    let store = Store::new(args.home.clone())?;
+    let dir = state_dir(args.home.clone())?;
+    if let Command::Config { command } = &args.command {
+        return config(command, &args, &dir);
+    }
+    let at = Addresses::of(&args, &Settings::read(&dir)?)?;
+    let api = Client::new(&at.interfaces);
+    let store = Store::new(dir, &at.accounts);
     if let Some(call) = plan(&args.command)? {
-        return execute(call, &args, &api, &store).await;
+        return execute(call, &args, &at, &api, &store).await;
     }
     match &args.command {
         Command::Accounts => emit(
-            &json!({"app_id":APP_ID,"name":"Silicon Interfaces","accounts_url":args.accounts_url,"api_url":args.api_url,"version":env!("CARGO_PKG_VERSION")}),
+            &json!({"app_id":APP_ID,"name":"Silicon Interfaces","accounts_url":at.accounts,"api_url":at.interfaces,"version":env!("CARGO_PKG_VERSION")}),
         ),
         Command::Login {
             command: Some(LoginCommand::Status),
@@ -519,7 +561,7 @@ async fn main() -> anyhow::Result<()> {
             if store.read()?.is_none() {
                 return emit(&json!({"authenticated":false}));
             }
-            let token = match token(&store, &args).await {
+            let token = match token(&store, &at).await {
                 Ok(token) => token,
                 Err(e) => return emit(&json!({"authenticated":false,"message":format!("{e:#}")})),
             };
@@ -552,7 +594,7 @@ async fn main() -> anyhow::Result<()> {
                     existing.account["id"].as_str().unwrap_or("another account")
                 );
             }
-            let tokens = accounts(&args)?
+            let tokens = accounts(&at)?
                 .exchange_slt_public_client(APP_ID, &slt)
                 .await
                 .context("Silicon Accounts did not accept the short-lived token")?;
@@ -561,8 +603,8 @@ async fn main() -> anyhow::Result<()> {
                 refresh_token: None,
                 expires_at: 0,
                 account: Value::Null,
-                api_url: args.api_url.clone(),
-                accounts_url: args.accounts_url.clone(),
+                api_url: at.interfaces.clone(),
+                accounts_url: at.accounts.clone(),
             };
             session.apply(tokens)?;
             // Saved before anything else can fail, so a live sign-in is never lost.
@@ -589,10 +631,7 @@ async fn main() -> anyhow::Result<()> {
             // shortcut: silicon-accounts-client's revoke_public_client only names Accounts' own
             // clients, so this is the same RFC 7009 call by hand; use the client once it covers apps.
             let response = reqwest::Client::new()
-                .post(format!(
-                    "{}/v1/oauth/revoke",
-                    session.accounts_url.trim_end_matches('/')
-                ))
+                .post(format!("{}/v1/oauth/revoke", at.accounts))
                 .form(&[("token", token), ("client_id", APP_ID)])
                 .send()
                 .await
@@ -631,7 +670,7 @@ async fn main() -> anyhow::Result<()> {
                 .await
                 .with_context(|| format!("Could not open {}", file.display()))?;
             let len = handle.metadata().await?.len();
-            let token = token(&store, &args).await?;
+            let token = token(&store, &at).await?;
             let key = args
                 .idempotency_key
                 .clone()
@@ -656,10 +695,16 @@ async fn main() -> anyhow::Result<()> {
 
 /// Makes a planned call: signs it, fills in the interface's current revision when the body
 /// needs one, and keys every write so a retry after an unknown outcome is safe.
-async fn execute(call: Call, args: &Args, api: &Client, store: &Store) -> anyhow::Result<()> {
+async fn execute(
+    call: Call,
+    args: &Args,
+    at: &Addresses,
+    api: &Client,
+    store: &Store,
+) -> anyhow::Result<()> {
     let token = match call.auth {
-        Auth::Required => Some(token(store, args).await?),
-        Auth::IfSignedIn if store.read()?.is_some() => Some(token(store, args).await?),
+        Auth::Required => Some(token(store, at).await?),
+        Auth::IfSignedIn if store.read()?.is_some() => Some(token(store, at).await?),
         _ => None,
     };
     let write = call.method != Method::GET;
@@ -717,22 +762,22 @@ async fn execute(call: Call, args: &Args, api: &Client, store: &Store) -> anyhow
 /// A valid access token for the saved sign-in, renewed first if it is about to expire. The
 /// lock keeps concurrent commands from presenting one refresh token twice, which would make
 /// Silicon Accounts revoke the whole sign-in.
-async fn token(store: &Store, args: &Args) -> anyhow::Result<String> {
+async fn token(store: &Store, at: &Addresses) -> anyhow::Result<String> {
     let _lock = store.lock()?;
     let mut session = store
         .read()?
         .with_context(|| format!("Not signed in to Interfaces. Run: {SIGN_IN}"))?;
     ensure!(
-        session.api_url == args.api_url && session.accounts_url == args.accounts_url,
-        "This sign-in belongs to Interfaces {} and Accounts {}. Use those URLs or a separate --home.",
+        session.api_url == at.interfaces,
+        "This sign-in was made for Interfaces at {}. Run `silicon-interfaces logout` and sign in again to use {}, or use a separate --home.",
         session.api_url,
-        session.accounts_url
+        at.interfaces
     );
     if session.expires_at <= now() + 60 {
         let refresh = session.refresh_token.clone().with_context(|| {
             format!("The sign-in expired. Run `silicon-interfaces logout`, then: {SIGN_IN}")
         })?;
-        let tokens = accounts(args)?
+        let tokens = accounts(at)?
             .refresh_app_public_client(APP_ID, &refresh)
             .await
             .with_context(|| format!("Silicon Accounts did not renew the sign-in. Run `silicon-interfaces logout`, then: {SIGN_IN}"))?;
@@ -742,8 +787,79 @@ async fn token(store: &Store, args: &Args) -> anyhow::Result<String> {
     Ok(session.access_token)
 }
 
-fn accounts(args: &Args) -> anyhow::Result<AccountsClient> {
-    Ok(AccountsClient::new(args.accounts_url.clone())?)
+fn accounts(at: &Addresses) -> anyhow::Result<AccountsClient> {
+    Ok(AccountsClient::new(at.accounts.clone())?)
+}
+
+/// The backends one command uses.
+struct Addresses {
+    interfaces: String,
+    accounts: String,
+}
+
+impl Addresses {
+    fn of(args: &Args, saved: &Settings) -> anyhow::Result<Self> {
+        let interfaces = endpoints::INTERFACES
+            .address(
+                args.interfaces_backend_url.as_deref(),
+                saved.get(&endpoints::INTERFACES),
+            )
+            .map_err(anyhow::Error::msg)?;
+        let accounts = endpoints::ACCOUNTS
+            .address(
+                args.accounts_backend_url.as_deref(),
+                saved.get(&endpoints::ACCOUNTS),
+            )
+            .map_err(anyhow::Error::msg)?;
+        Ok(Self {
+            interfaces,
+            accounts,
+        })
+    }
+}
+
+/// HOME/.interfaces/settings.json: the addresses saved with `config set`.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(transparent)]
+struct Settings(BTreeMap<String, String>);
+
+impl Settings {
+    const FILE: &str = "settings.json";
+
+    fn read(dir: &Path) -> anyhow::Result<Self> {
+        match fs::read(dir.join(Self::FILE)) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .context("The saved settings are unreadable; delete .interfaces/settings.json."),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e.into()),
+        }
+    }
+    fn get(&self, backend: &endpoints::Backend) -> Option<&str> {
+        self.0.get(backend.setting).map(String::as_str)
+    }
+}
+
+fn config(command: &ConfigCommand, args: &Args, dir: &Path) -> anyhow::Result<()> {
+    let mut saved = Settings::read(dir)?;
+    match command {
+        ConfigCommand::Show => {
+            let at = Addresses::of(args, &saved)?;
+            return emit(&json!({
+                endpoints::INTERFACES.setting: at.interfaces,
+                endpoints::ACCOUNTS.setting: at.accounts,
+                "saved": saved,
+            }));
+        }
+        ConfigCommand::Set { setting, url } => {
+            let url = endpoints::check(setting, url).map_err(anyhow::Error::msg)?;
+            saved.0.insert(setting.clone(), url);
+        }
+        ConfigCommand::Unset { setting } => {
+            saved.0.remove(setting);
+        }
+    }
+    write_private(dir, Settings::FILE, &saved)?;
+    emit(&json!({"saved":saved}))
 }
 
 /// The short-lived token from plain `silicon-accounts login --app` output or its `--json` form.
@@ -815,11 +931,11 @@ struct Session {
 }
 
 fn api_url() -> String {
-    API_URL.into()
+    endpoints::INTERFACES.default.into()
 }
 
 fn accounts_url() -> String {
-    ACCOUNTS_URL.into()
+    endpoints::ACCOUNTS.default.into()
 }
 
 impl Session {
@@ -833,67 +949,95 @@ impl Session {
     }
 }
 
-/// HOME/.interfaces: session.json (owner-only) and the lock serializing its use.
+/// HOME/.interfaces, where this tool keeps its files.
+fn state_dir(home: Option<PathBuf>) -> anyhow::Result<PathBuf> {
+    let home = home
+        .or_else(std::env::home_dir)
+        .context("No home directory; pass --home or set SILICON_HOME.")?;
+    Ok(home.join(".interfaces"))
+}
+
+fn create_dir(dir: &Path) -> anyhow::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)?;
+    Ok(())
+}
+
+fn private_file(path: &Path, create_new: bool) -> anyhow::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true);
+    if create_new {
+        options.create_new(true);
+    } else {
+        options.create(true).truncate(false);
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    Ok(options.open(path)?)
+}
+
+/// Replaces a file in one step, readable by its owner only.
+fn write_private(dir: &Path, name: &str, value: &impl Serialize) -> anyhow::Result<()> {
+    create_dir(dir)?;
+    let temp = dir.join(format!(".{name}-{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = private_file(&temp, true)?;
+    file.write_all(&serde_json::to_vec(value)?)?;
+    file.sync_all()?;
+    fs::rename(temp, dir.join(name))?;
+    Ok(())
+}
+
+/// The saved sign-in for one Accounts backend (owner-only), and the lock serializing its use.
+/// The default backend's is session.json; any other has a file named after its address.
 struct Store {
     dir: PathBuf,
+    file: String,
+    accounts_url: String,
 }
 
 impl Store {
-    fn new(home: Option<PathBuf>) -> anyhow::Result<Self> {
-        let home = home
-            .or_else(std::env::home_dir)
-            .context("No home directory; pass --home or set SILICON_HOME.")?;
-        Ok(Self {
-            dir: home.join(".interfaces"),
-        })
-    }
-    fn create_dir(&self) -> anyhow::Result<()> {
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(&self.dir)?;
-        Ok(())
-    }
-    fn private_file(path: &Path, create_new: bool) -> anyhow::Result<fs::File> {
-        let mut options = fs::OpenOptions::new();
-        options.read(true).write(true);
-        if create_new {
-            options.create_new(true);
+    fn new(dir: PathBuf, accounts_url: &str) -> Self {
+        let file = if accounts_url == endpoints::ACCOUNTS.default {
+            "session.json".into()
         } else {
-            options.create(true).truncate(false);
+            format!("session-{}.json", encode(accounts_url))
+        };
+        Self {
+            dir,
+            file,
+            accounts_url: accounts_url.into(),
         }
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        Ok(options.open(path)?)
     }
-    fn read(&self) -> anyhow::Result<Option<Session>> {
-        match fs::read(self.dir.join("session.json")) {
-            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes).context(
-                "The saved Interfaces sign-in is unreadable; delete .interfaces/session.json and sign in again.",
-            )?)),
+    fn load(path: &Path) -> anyhow::Result<Option<Session>> {
+        match fs::read(path) {
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes).with_context(|| {
+                format!(
+                    "The saved Interfaces sign-in is unreadable; delete {} and sign in again.",
+                    path.display()
+                )
+            })?)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         }
     }
+    /// The sign-in for this Accounts backend, never one that another backend issued.
+    fn read(&self) -> anyhow::Result<Option<Session>> {
+        let session = Self::load(&self.dir.join(&self.file))?;
+        Ok(session.filter(|s| s.accounts_url == self.accounts_url))
+    }
     fn save(&self, session: &Session) -> anyhow::Result<()> {
-        self.create_dir()?;
-        let temp = self
-            .dir
-            .join(format!(".session-{}.tmp", uuid::Uuid::new_v4()));
-        let mut file = Self::private_file(&temp, true)?;
-        file.write_all(&serde_json::to_vec(session)?)?;
-        file.sync_all()?;
-        fs::rename(temp, self.dir.join("session.json"))?;
-        Ok(())
+        write_private(&self.dir, &self.file, session)
     }
     fn remove(&self) -> anyhow::Result<()> {
-        fs::remove_file(self.dir.join("session.json"))?;
+        fs::remove_file(self.dir.join(&self.file))?;
         Ok(())
     }
     fn lock(&self) -> anyhow::Result<fs::File> {
-        self.create_dir()?;
-        let file = Self::private_file(&self.dir.join("session.lock"), false)?;
+        create_dir(&self.dir)?;
+        let file = private_file(&self.dir.join("session.lock"), false)?;
         file.lock()?;
         Ok(file)
     }
@@ -1010,7 +1154,11 @@ mod tests {
         let s: Session = serde_json::from_value(json!({"access_token":"a","token_type":"Bearer","expires_in":1800,"refresh_token":"sar_r","scope":"profile","account":{"id":"si:test"}})).unwrap();
         assert_eq!(
             (s.expires_at, s.api_url.as_str(), s.accounts_url.as_str()),
-            (0, API_URL, ACCOUNTS_URL)
+            (
+                0,
+                endpoints::INTERFACES.default,
+                endpoints::ACCOUNTS.default
+            )
         );
         assert_eq!(s.account["id"], "si:test");
     }
@@ -1019,15 +1167,16 @@ mod tests {
     fn the_session_is_saved_owner_only_and_removed() {
         let home = std::env::temp_dir().join(format!("interfaces-cli-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&home).unwrap();
-        let store = Store::new(Some(home.clone())).unwrap();
+        let dir = state_dir(Some(home.clone())).unwrap();
+        let store = Store::new(dir, endpoints::ACCOUNTS.default);
         assert!(store.read().unwrap().is_none());
         let session = Session {
             access_token: "a".into(),
             refresh_token: Some("sar_r".into()),
             expires_at: 1,
             account: json!({"id":"si:test"}),
-            api_url: "http://api".into(),
-            accounts_url: "http://accounts".into(),
+            api_url: endpoints::INTERFACES.default.into(),
+            accounts_url: endpoints::ACCOUNTS.default.into(),
         };
         let _lock = store.lock().unwrap();
         store.save(&session).unwrap();
@@ -1044,5 +1193,87 @@ mod tests {
         store.remove().unwrap();
         assert!(store.read().unwrap().is_none());
         fs::remove_dir_all(home).unwrap();
+    }
+
+    fn session(token: &str, accounts_url: &str) -> Session {
+        serde_json::from_value(json!({"access_token":token,"expires_at":i64::MAX,
+            "api_url":endpoints::INTERFACES.default,"accounts_url":accounts_url}))
+        .unwrap()
+    }
+    fn temporary_dir() -> PathBuf {
+        std::env::temp_dir().join(format!("interfaces-cli-{}", uuid::Uuid::new_v4()))
+    }
+
+    #[tokio::test]
+    async fn a_token_is_used_only_with_the_backends_it_was_made_for() {
+        let dir = temporary_dir();
+        let at = |interfaces: &str, accounts: &str| Addresses {
+            interfaces: interfaces.into(),
+            accounts: accounts.into(),
+        };
+        let ours = at(endpoints::INTERFACES.default, endpoints::ACCOUNTS.default);
+        let theirs = at(
+            endpoints::INTERFACES.default,
+            "https://backend.accounts.example.com",
+        );
+        // What the version before December 2026 left behind, for the same file name.
+        let earlier = session("earlier", "https://accounts.teamofsilicons.com");
+        write_private(&dir, "session.json", &earlier).unwrap();
+        let store = |at: &Addresses| Store::new(dir.clone(), &at.accounts);
+        let refused = token(&store(&ours), &ours).await.unwrap_err().to_string();
+        assert!(!refused.contains("earlier"), "{refused}");
+
+        // Each Accounts backend has its own sign-in.
+        for (name, at) in [("ours", &ours), ("theirs", &theirs)] {
+            store(at).save(&session(name, &at.accounts)).unwrap();
+        }
+        assert_eq!(token(&store(&ours), &ours).await.unwrap(), "ours");
+        assert_eq!(token(&store(&theirs), &theirs).await.unwrap(), "theirs");
+
+        let elsewhere = at("https://interfaces.example.com", &ours.accounts);
+        let refused = token(&store(&ours), &elsewhere).await.unwrap_err();
+        assert!(refused.to_string().contains("sign in again"), "{refused}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn addresses_come_from_the_flag_or_the_saved_settings() {
+        let dir = temporary_dir();
+        let parse = |argv: &[&str]| {
+            Args::try_parse_from(std::iter::once("silicon-interfaces").chain(argv.iter().copied()))
+        };
+        let run = |argv: &[&str]| {
+            let args = parse(argv).unwrap();
+            let Command::Config { command } = &args.command else {
+                panic!("not a config command")
+            };
+            config(command, &args, &dir)
+        };
+        let saved = "https://backend.accounts.example.com";
+        run(&["config", "set", "accounts-backend-url", saved]).unwrap();
+        assert!(
+            run(&[
+                "config",
+                "set",
+                "accounts-backend-url",
+                "http://example.com"
+            ])
+            .is_err()
+        );
+        assert!(parse(&["config", "set", "accounts-url", saved]).is_err());
+
+        let accounts = |argv: &[&str]| {
+            Addresses::of(&parse(argv).unwrap(), &Settings::read(&dir).unwrap())
+                .unwrap()
+                .accounts
+        };
+        assert_eq!(accounts(&["accounts"]), saved);
+        let flag = "--accounts-backend-url";
+        let flagged = accounts(&["accounts", flag, "http://localhost:8760/"]);
+        assert_eq!(flagged, "http://localhost:8760");
+        assert!(parse(&["accounts", "--accounts-url", saved]).is_err());
+        run(&["config", "unset", "accounts-backend-url"]).unwrap();
+        assert_eq!(accounts(&["accounts"]), endpoints::ACCOUNTS.default);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

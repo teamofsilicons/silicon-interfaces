@@ -10,6 +10,7 @@ path = "src/main.rs"
 silicon-publishing-policy = { path = "../../vendor/silicon-publishing-policy" }
 silicon-interfaces-core.workspace = true
 silicon-accounts-client.workspace = true
+silicon-interfaces-client.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

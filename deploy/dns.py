@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Add only Silicon Interfaces' two production DNS records, preserving the Namecheap zone.
+"""Add only the Silicon Interfaces backend's production DNS record, preserving the Namecheap zone.
+
+The pages' record, `interfaces`, points at Vercel and is not managed here.
 
 Dry-run by default. Credentials stay in memory; snapshots contain DNS data only.
 Namecheap replaces the whole zone and offers no compare-and-swap operation: do
@@ -24,7 +26,7 @@ import xml.etree.ElementTree as ET
 
 DOMAIN = "teamofsilicons.com"
 ENDPOINT = "https://api.namecheap.com/xml.response"
-OWNED_HOSTS = {"api.interfaces", "interfaces"}
+OWNED_HOSTS = {"backend.interfaces"}
 REPO = Path(__file__).resolve().parents[1]
 
 
@@ -144,7 +146,7 @@ def same_zone(left, right):
 
 
 def plan(zone, public_ip):
-    expected = {"api.interfaces": ("A", public_ip), "interfaces": ("A", public_ip)}
+    expected = {hostname: ("A", public_ip) for hostname in OWNED_HOSTS}
     additions = []
     for hostname, (kind, address) in expected.items():
         existing = [record for record in zone["records"] if name(record) == hostname]

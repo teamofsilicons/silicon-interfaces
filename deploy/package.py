@@ -45,7 +45,7 @@ def extract_binary(archive, member, destination):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for key in ("api", "node", "caddy"):
+    for key in ("api", "caddy"):
         parser.add_argument("--" + key, required=True, type=Path)
         parser.add_argument("--" + key + "-sha256", required=True)
     parser.add_argument("--interfaces-revision", required=True)
@@ -55,7 +55,7 @@ def main():
     for revision in (args.interfaces_revision, args.accounts_revision):
         if not re.fullmatch(r"[0-9a-f]{40}", revision):
             parser.error("source revisions must be full Git commit IDs")
-    for key in ("api", "node", "caddy"):
+    for key in ("api", "caddy"):
         expected = getattr(args, key + "_sha256")
         if not re.fullmatch(r"[0-9a-f]{64}", expected) or digest(getattr(args, key)) != expected:
             parser.error(f"{key} input checksum mismatch")
@@ -67,10 +67,7 @@ def main():
         (stage / "bin").mkdir()
         shutil.copyfile(args.api, stage / "bin/interfaces-api")
         (stage / "bin/interfaces-api").chmod(0o755)
-        extract_binary(args.node, "node-v24.21.0-linux-arm64/bin/node", stage / "bin/node")
         extract_binary(args.caddy, "caddy", stage / "bin/caddy")
-        shutil.copyfile(ROOT / "web/server.mjs", stage / "web-server.mjs")
-        shutil.copytree(ROOT / "web/public", stage / "public", symlinks=False)
         for script in ("install.py", "backup.py"):
             shutil.copyfile(ROOT / "deploy" / script, stage / script)
         files = {str(path.relative_to(stage)): {"sha256": digest(path), "bytes": path.stat().st_size}

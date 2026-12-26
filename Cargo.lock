@@ -2579,6 +2579,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "silicon-accounts-client",
+ "silicon-interfaces-client",
  "silicon-interfaces-core",
  "silicon-publishing-policy",
  "sqlx",

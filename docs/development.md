@@ -23,6 +23,6 @@ The launcher retains private generated service credentials under ignored `.dev/`
 | Interfaces API | http://localhost:8670 |
 | Interfaces catalog | http://localhost:8671 |
 
-The catalog's `DEVELOPER_URL` can point at the local developer portal. Its production default remains `https://developers.teamofsilicons.com`.
+The catalog's `SILICON_DEVELOPERS_URL` can point at the local developer portal. Its production default remains `https://developers.teamofsilicons.com`.
 
 `python3 scripts/dev.py status` checks readiness without restarting processes. Running the Accounts launcher again stops and replaces only its own 8760 stack, applying current migrations; do this only after checking the live process and build state. API/site launchers refuse to duplicate a live but unhealthy process. Cargo builds do not restart the running registry automatically.

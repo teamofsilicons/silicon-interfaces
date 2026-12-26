@@ -13,8 +13,8 @@ if not RUNTIME.exists():
     with os.fdopen(fd,'w') as f:json.dump({'internal_token':secrets.token_urlsafe(40),'seal_key':secrets.token_urlsafe(40)},f)
 config=json.loads(RUNTIME.read_text())
 env=os.environ.copy()
-env.update({'ACCOUNTS_PORT':'8760','ACCOUNTS_API_PORT':'8759','MOCK_OIDC_PORT':'8761','MOCK_MESSAGING_PORT':'8762','FAKE_APPS_PORT':'8763','MOCK_IRIS_PORT':'8764','DEVELOPER_PORT':'8765','APPS_API_PORT':'8766','ACCOUNTS_PGPORT':'5557','ACCOUNTS_PGDATA':str(STATE/'pg'),'ACCOUNTS_DB_NAME':'accounts_interfaces','ACCOUNTS_INTERNAL_TOKEN':config['internal_token'],'ACCOUNTS_INTERFACES_INTERNAL_TOKEN':config['internal_token'],'INTERFACES_API_URL':'http://127.0.0.1:8670','CELLS_API_URL':'http://127.0.0.1:8674','CARGO_TARGET_DIR':str(ACCOUNTS/'target/integration'),'SILICON_APPS_DIR':str(ROOT.parent/'silicon-apps'),'APPS_SERVER_BIN':str(ROOT.parent/'silicon-apps/target/debug/apps-server')})
-env.update({'INTERFACES_DATABASE_URL':'postgres://postgres@127.0.0.1:5557/silicon_interfaces','INTERFACES_ACCOUNTS_URL':'http://localhost:8760','INTERFACES_PUBLIC_URL':'http://localhost:8670','INTERFACES_DATA_DIR':str(STATE/'files'),'INTERFACES_SEAL_KEY':config['seal_key'],'INTERFACES_ALLOW_LOCAL_URLS':'true'})
+env.update({'ACCOUNTS_PORT':'8760','ACCOUNTS_API_PORT':'8759','MOCK_OIDC_PORT':'8761','MOCK_MESSAGING_PORT':'8762','FAKE_APPS_PORT':'8763','MOCK_IRIS_PORT':'8764','DEVELOPER_PORT':'8765','APPS_API_PORT':'8766','ACCOUNTS_PGPORT':'5557','ACCOUNTS_PGDATA':str(STATE/'pg'),'ACCOUNTS_DB_NAME':'accounts_interfaces','ACCOUNTS_INTERNAL_TOKEN':config['internal_token'],'ACCOUNTS_INTERFACES_INTERNAL_TOKEN':config['internal_token'],'CELLS_API_URL':'http://127.0.0.1:8674','CARGO_TARGET_DIR':str(ACCOUNTS/'target/integration'),'SILICON_APPS_DIR':str(ROOT.parent/'silicon-apps'),'APPS_SERVER_BIN':str(ROOT.parent/'silicon-apps/target/debug/apps-server')})
+env.update({'INTERFACES_DATABASE_URL':'postgres://postgres@127.0.0.1:5557/silicon_interfaces','SILICON_ACCOUNTS_BACKEND_URL':'http://localhost:8760','SILICON_INTERFACES_BACKEND_URL':'http://localhost:8670','INTERFACES_DATA_DIR':str(STATE/'files'),'INTERFACES_SEAL_KEY':config['seal_key'],'INTERFACES_ALLOW_LOCAL_URLS':'true'})
 def healthy(url):
     try:
         with urllib.request.urlopen(url,timeout=2) as r:return r.status==200
@@ -55,6 +55,6 @@ elif args.command=='api':
     if not args.no_build:subprocess.run(['cargo','build','--workspace','--quiet'],cwd=ROOT,check=True)
     start('api',[str(ROOT/'target/debug/interfaces-api')],ROOT,{},'http://localhost:8670/health/ready')
 elif args.command=='site':
-    start('site',['node','server.mjs'],ROOT/'web',{'PORT':'8671','DEVELOPER_URL':'http://localhost:8765'},'http://localhost:8671')
+    start('site',['node','server.mjs'],ROOT/'web',{'PORT':'8671','SILICON_DEVELOPERS_URL':'http://localhost:8765'},'http://localhost:8671')
 else:
     for name,url in [('accounts','http://localhost:8760/v1/meta'),('developer','http://localhost:8765'),('interfaces','http://localhost:8670/health/ready'),('site','http://localhost:8671')]:print(name+': '+('healthy' if healthy(url) else 'not ready'))

@@ -16,7 +16,7 @@ async fn list(
     owned(&app, &id, &a).await?;
     let rows=sqlx::query("SELECT id,target,status,created_at::text FROM invitations WHERE interface_id=$1 ORDER BY created_at DESC").bind(id).fetch_all(&app.db).await?;
     Ok(Json(
-        json!({"invites":rows.iter().map(|r|json!({"id":r.get::<Uuid,_>("id"),"target":r.get::<Value,_>("target"),"status":r.get::<String,_>("status"),"created_at":r.get::<String,_>("created_at")})).collect::<Vec<_>>()}),
+        json!({"invites":rows.iter().map(|r|json!({"id":r.get::<Uuid,_>("id"),"target":app.config.current_links(r.get("target")),"status":r.get::<String,_>("status"),"created_at":r.get::<String,_>("created_at")})).collect::<Vec<_>>()}),
     ))
 }
 async fn invite(
@@ -31,11 +31,11 @@ async fn invite(
     {
         let mut tx = app.db.begin().await?;
         lock_key(&mut tx, &a.uuid, &key).await?;
-        let (i, _) = locked(&mut tx, &id).await?;
+        let (i, _) = locked(&app, &mut tx, &id).await?;
         if !i.permits(&a, Permission::Manage) {
             return Err(Error::forbidden());
         }
-        if let Some(response) = receipt(&mut tx, &a.uuid, &key, &hash).await? {
+        if let Some(response) = receipt(&app, &mut tx, &a.uuid, &key, &hash).await? {
             tx.commit().await?;
             return Ok(Json(response));
         }
@@ -87,11 +87,11 @@ async fn invite(
     };
     let mut tx = app.db.begin().await?;
     lock_key(&mut tx, &a.uuid, &key).await?;
-    let (i, pending) = locked(&mut tx, &id).await?;
+    let (i, pending) = locked(&app, &mut tx, &id).await?;
     if !i.permits(&a, Permission::Manage) {
         return Err(Error::forbidden());
     }
-    if let Some(response) = receipt(&mut tx, &a.uuid, &key, &hash).await? {
+    if let Some(response) = receipt(&app, &mut tx, &a.uuid, &key, &hash).await? {
         tx.commit().await?;
         return Ok(Json(response));
     }
@@ -154,6 +154,7 @@ fn checked_receipt(row: Option<sqlx::postgres::PgRow>, hash: &str) -> Result<Opt
 }
 
 async fn receipt(
+    app: &App,
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     actor: &str,
     key: &str,
@@ -166,7 +167,7 @@ async fn receipt(
     .bind(key)
     .fetch_optional(&mut **tx)
     .await?;
-    checked_receipt(row, hash)
+    Ok(checked_receipt(row, hash)?.map(|saved| app.config.current_links(saved)))
 }
 
 async fn save_receipt(
@@ -181,6 +182,7 @@ async fn save_receipt(
     Ok(())
 }
 async fn locked(
+    app: &App,
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     id: &str,
 ) -> Result<(Interface, bool)> {
@@ -192,7 +194,7 @@ async fn locked(
     .await?
     .ok_or_else(Error::missing)?;
     Ok((
-        serde_json::from_value(row.get("state"))?,
+        app.config.interface(row.get("state"))?,
         row.get::<Option<Uuid>, _>("pending_operation").is_some(),
     ))
 }
@@ -252,7 +254,7 @@ async fn answer(app: App, id: String, headers: HeaderMap, accept: bool) -> Resul
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(Error::missing)?;
-    let (mut i, pending) = locked(&mut tx, &interface_id).await?;
+    let (mut i, pending) = locked(&app, &mut tx, &interface_id).await?;
     let row = sqlx::query(
         "SELECT interface_id,target_uuid,status FROM invitations WHERE id=$1 FOR UPDATE",
     )
@@ -271,7 +273,7 @@ async fn answer(app: App, id: String, headers: HeaderMap, accept: bool) -> Resul
     if i.deleted_at.is_some() {
         return Err(Error::missing());
     }
-    if let Some(response) = receipt(&mut tx, &a.uuid, &key, &hash).await? {
+    if let Some(response) = receipt(&app, &mut tx, &a.uuid, &key, &hash).await? {
         tx.commit().await?;
         return Ok(Json(response));
     }
@@ -353,11 +355,11 @@ async fn leave(
     let hash = request_hash("leave", &id, &b)?;
     let mut tx = app.db.begin().await?;
     lock_key(&mut tx, &a.uuid, &key).await?;
-    if let Some(response) = receipt(&mut tx, &a.uuid, &key, &hash).await? {
+    if let Some(response) = receipt(&app, &mut tx, &a.uuid, &key, &hash).await? {
         tx.commit().await?;
         return Ok(Json(response));
     }
-    let (mut i, pending) = locked(&mut tx, &id).await?;
+    let (mut i, pending) = locked(&app, &mut tx, &id).await?;
     if !i.is_creator(&a.uuid) || !i.permits(&a, Permission::Read) {
         return Err(Error::forbidden());
     }
@@ -400,6 +402,7 @@ async fn people(State(app): State<App>, headers: HeaderMap) -> Result<Json<Value
         .fetch_optional(&app.db)
         .await?;
         let profile=match profile {Some(p)=>p,None=>sqlx::query_scalar::<_,Value>("SELECT c FROM interfaces i CROSS JOIN LATERAL jsonb_array_elements(i.state->'creators') c WHERE c->>'uuid'=$1 LIMIT 1").bind(&peer).fetch_optional(&app.db).await?.unwrap_or(json!({}))};
+        let profile = app.config.current_links(profile);
         items.push(json!({"uuid":peer,"id":profile["id"],"display_name":profile["display_name"],"pfp_url":profile["pfp_url"],"sent":row.get::<i64,_>("sent"),"received":row.get::<i64,_>("received"),"last_invited_at":row.get::<String,_>("last_invited_at")}));
     }
     Ok(Json(json!({"items":items})))

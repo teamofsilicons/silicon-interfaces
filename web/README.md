@@ -11,7 +11,8 @@ receive management credentials. Creation and management are on the Developer sit
 
 ## How it works
 
-Everything is in `server.mjs`.
+The code is in `server.mjs`. On Vercel, `api/index.mjs` hands each page request to it
+and Vercel serves the files in `public/` itself.
 
 1. `handle()` receives every request. It allows only `GET` and `HEAD`, and serves
    the two stylesheets and four fonts from a fixed list.
@@ -33,7 +34,7 @@ package installation. Rebuild them after editing UI source with `npm ci` and
 `npm run build:ui`.
 
 ```sh
-INTERFACES_API_URL=http://127.0.0.1:8670 PORT=8671 npm start
+SILICON_INTERFACES_BACKEND_URL=http://127.0.0.1:8670 PORT=8671 npm start
 npm run check
 ```
 
@@ -41,22 +42,40 @@ Open http://127.0.0.1:8671.
 
 ## Settings and addresses
 
-The addresses are read at the top of `server.mjs`. `DEVELOPER_URL` is the
-Developer site that "Create an interface" links to.
+`endpoints.mjs` holds every Team of Silicons address the site uses. They are
+read on the server for each page, so one build works for any organization. Only
+`https` is accepted, except for localhost.
 
-`INTERFACES_API_URL` is the backend, by default `http://127.0.0.1:8670`. Set
-`INTERFACES_API_URL=https://api.interfaces.teamofsilicons.com` in
-production, and configure `HOST` and `PORT` for the server's listener. The
-server fetches the API directly, so the browser does not need cross-origin
-access. The service must return absolute asset URLs reachable by visitors.
+| Variable | Default |
+| --- | --- |
+| `SILICON_INTERFACES_BACKEND_URL` | `https://backend.interfaces.teamofsilicons.com` |
+| `SILICON_DEVELOPERS_URL` | `https://developers.teamofsilicons.com` |
+| `SILICON_TEAM_URL` | `https://teamofsilicons.com` |
+
+`HOST` and `PORT` set the local listener. The server fetches the backend
+directly, so the browser does not need cross-origin access. The backend must
+return absolute file addresses that visitors can reach.
+
+## Vercel
+
+The pages run on Vercel at `interfaces.teamofsilicons.com`. Create the project
+with `web` as its root directory; `vercel.json` has the rest. Vercel serves the
+files in `public/` and runs `api/index.mjs` for every page.
+
+Set `INTERFACES_SITE_TOKEN` in the project to the same random value (32–512
+URL-safe characters) as in the backend's runtime secret. All visitors reach the
+backend from a few shared Vercel addresses. With this secret the backend counts
+each visitor separately; without it, all of them together get the 120 requests
+per minute meant for one. It is sent only to the backend, never to a browser.
 
 ## Things that surprise people
 
 - `public/ui.cjs` and `public/ui.css` are built files. Edit `ui-src/` and build
   again; do not edit them by hand.
-- Settings are read when the server starts, so restart it after changing one.
-- The visitor's address is taken from `X-Forwarded-For` only when the request comes
-  from a proxy on the same computer.
+- Vercel gives a changed setting only to new deployments, so deploy again after
+  changing one.
+- The visitor's address is taken from `X-Forwarded-For` only on Vercel, or when the
+  request comes from a proxy on the same computer.
 
 ## More about the pages
 

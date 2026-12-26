@@ -9,8 +9,8 @@ The HTTP service that keeps the list of interfaces: who created them, how people
 ## How it works
 
 1. `src/main.rs` reads the settings, connects to PostgreSQL, applies the files in `migrations/`, and starts the server and two background jobs.
-2. `src/rate_limit.rs` counts requests per address: 120 a minute, or 12,000 for the Developer server and local callers.
-3. For anything that needs a sign-in, `actor()` in `main.rs` checks the token's signature with the keys from Accounts, accepts only sessions made for `silicon-interfaces` or `developer`, and asks Accounts who it is. It then asks Organizations what the person may publish for a team.
+2. `src/rate_limit.rs` counts requests per address: 120 a minute, or 12,000 for the Developer server and local callers. The public site names its visitor and proves itself with a shared secret, so each visitor is counted separately.
+3. For anything that needs a sign-in, `actor()` in `main.rs` checks the token's signature with the keys from Accounts and its issuer against the one Accounts names in `/.well-known/openid-configuration`. It accepts only sessions made for `silicon-interfaces` or `developer`, and asks Accounts who it is. Then it asks Organizations what the person may publish for a team.
 4. `src/registry.rs` handles interfaces and `src/collaborators.rs` handles invitations. The rules for what is valid are in [`core`](../core/README.md).
 5. Every change goes through `mutate()` in `registry.rs`. It saves the intended change first, sends it to Accounts, and only then makes it current. After a crash or a lost answer, the same request with the same `Idempotency-Key` finishes the change instead of repeating it.
 6. `src/uploads.rs` reserves space, writes the file, checks it, then records it. A job removes unfinished files every minute.
@@ -37,15 +37,13 @@ There is no OpenAPI file. `silicon-interfaces request --help` lists every addres
 ```sh
 python3 scripts/dev.py database && python3 scripts/dev.py api   # the local stack, see docs/development.md
 cargo test -p silicon-interfaces-server
-INTERFACES_TEST_ADMIN_URL=postgres://postgres@127.0.0.1:5432/postgres \
-  cargo test -p silicon-interfaces-server -- --include-ignored    # also the database tests
+# also the database tests, with a throwaway PostgreSQL in Docker
+deploy/pods/with-services.sh cargo test -p silicon-interfaces-server -- --include-ignored
 ```
-
-The database tests create and drop their own databases. Use a throwaway PostgreSQL server.
 
 ## Settings and addresses
 
-[Service operation](../../docs/operations.md) explains the settings. The service does not start without `INTERFACES_DATABASE_URL`, `INTERFACES_SEAL_KEY` and `ACCOUNTS_INTERNAL_TOKEN`; the last two are secrets. `INTERFACES_ACCOUNTS_URL`, `INTERFACES_ORGANIZATIONS_URL` and `INTERFACES_PUBLIC_URL` are the addresses of Accounts, Organizations and this service. Their defaults are in `src/main.rs`.
+[Service operation](../../docs/operations.md) explains the settings. The service does not start without `INTERFACES_DATABASE_URL`, `INTERFACES_SEAL_KEY` and `ACCOUNTS_INTERNAL_TOKEN`; the last two are secrets. `SILICON_ACCOUNTS_BACKEND_URL`, `SILICON_ORGANIZATIONS_BACKEND_URL` and `SILICON_INTERFACES_BACKEND_URL` are the addresses of Accounts, Organizations and this service. Their defaults are in [`crates/client/src/endpoints.rs`](../client/src/endpoints.rs), except that this service assumes `http://localhost:8670` for itself.
 
 ## Where data is kept
 
@@ -56,6 +54,6 @@ The database tests create and drop their own databases. Use a throwaway PostgreS
 
 - A change must name the `revision` it starts from. An older one is refused, so nobody overwrites newer work.
 - While a change waits for Accounts, other changes to that interface are refused. Send the same request again to finish it.
-- Listings store the full address of each uploaded file, built from `INTERFACES_PUBLIC_URL` at the time. If that address changes, saved links must be moved too.
+- Listings store the full address of each uploaded file, and copies of their creators' profile photo links. Some name the addresses of before December 2026. Saved rows are never rewritten: `src/links.rs` gives an old link today's address when a row is read. Accounts keeps its own copies of logo links.
 - Losing the seal key makes saved answers, including interrupted secret changes, unreadable.
 - The Cell routes are off until Silicon Cloud exists; see [TODO.md](../../TODO.md).

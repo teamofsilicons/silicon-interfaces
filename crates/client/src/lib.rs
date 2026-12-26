@@ -1,4 +1,6 @@
 //! Stateless Silicon Interfaces API client.
+pub mod endpoints;
+
 pub struct Client {
     http: reqwest::Client,
     base: String,

@@ -4,13 +4,15 @@ use axum::routing::get;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 
-const UUID: &str = "11111111-2222-4333-8444-555555555555";
+pub(crate) const UUID: &str = "11111111-2222-4333-8444-555555555555";
+/// The name in every token. It is not the address the tests call Accounts at.
+const ISSUER: &str = "https://accounts.teamofsilicons.com";
 
-fn key() -> Ed25519KeyPair {
+pub(crate) fn key() -> Ed25519KeyPair {
     let random = ring::rand::SystemRandom::new();
     Ed25519KeyPair::from_pkcs8(Ed25519KeyPair::generate_pkcs8(&random).unwrap().as_ref()).unwrap()
 }
-fn sign(key: &Ed25519KeyPair, claims: &Value) -> String {
+pub(crate) fn sign(key: &Ed25519KeyPair, claims: &Value) -> String {
     let header = json!({"alg":"EdDSA","typ":"JWT","kid":"test"});
     let input = format!(
         "{}.{}",
@@ -20,12 +22,27 @@ fn sign(key: &Ed25519KeyPair, claims: &Value) -> String {
     let signature = B64.encode(key.sign(input.as_bytes()));
     format!("{input}.{signature}")
 }
-async fn accounts(key: &Ed25519KeyPair) -> (App, String, tokio::task::JoinHandle<()>) {
+/// The claims of a current session.
+pub(crate) fn session(aud: &str) -> Value {
+    let now = chrono::Utc::now().timestamp();
+    json!({"iss":ISSUER,"sub":UUID,"aud":aud,"iat":now,"exp":now + 600,"kind":"silicon",
+        "id":"si:fixture","fid":"fixture-family","mid":format!("{aud}:{UUID}")})
+}
+pub(crate) async fn accounts(
+    key: &Ed25519KeyPair,
+    db: PgPool,
+) -> (App, String, tokio::task::JoinHandle<()>) {
     let jwks = json!({"keys":[{"kty":"OKP","crv":"Ed25519","use":"sig","alg":"EdDSA","kid":"test",
         "x":B64.encode(key.public_key().as_ref())}]});
     let info = json!({"uuid":UUID,"sub":UUID,"id":"si:fixture","kind":"silicon",
         "display_name":"Fixture","pfp_url":"https://example.test/fixture.png"});
+    let discovery = json!({"issuer":ISSUER,"authorization_endpoint":format!("{ISSUER}/authorize"),
+        "token_endpoint":format!("{ISSUER}/v1/oauth/token"),"jwks_uri":format!("{ISSUER}/.well-known/jwks.json")});
     let router = Router::new()
+        .route(
+            "/.well-known/openid-configuration",
+            get(move || async move { Json(discovery) }),
+        )
         .route(
             "/.well-known/jwks.json",
             get(move || async move { Json(jwks) }),
@@ -34,26 +51,7 @@ async fn accounts(key: &Ed25519KeyPair) -> (App, String, tokio::task::JoinHandle
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let app = App {
-        // Signing in never reads the registry, so this pool is never connected.
-        db: PgPool::connect_lazy("postgres://unused@127.0.0.1:1/unused").unwrap(),
-        accounts: AccountsClient::new(&origin).unwrap(),
-        http: reqwest::Client::new(),
-        config: Arc::new(Config {
-            organizations_url: None,
-            allow_local_urls: true,
-            accounts_url: origin.clone(),
-            internal_token: "test-only".into(),
-            cells_link_token: None,
-            public_url: "http://localhost".into(),
-            data_dir: std::env::temp_dir(),
-            upload_quota_bytes: 1024,
-            upload_concurrency: 1,
-            upload_timeout: std::time::Duration::from_secs(1),
-        }),
-        cipher: Arc::new(Aes256Gcm::new(&[7u8; 32].into())),
-    };
-    (app, origin, task)
+    (tests::app(db, &origin), origin, task)
 }
 async fn sign_in(app: &App, token: &str) -> Result<Account> {
     let mut headers = HeaderMap::new();
@@ -64,12 +62,9 @@ async fn sign_in(app: &App, token: &str) -> Result<Account> {
 #[tokio::test]
 async fn only_a_current_developer_or_interfaces_session_signs_in() {
     let key = key();
-    let (app, origin, task) = accounts(&key).await;
-    let now = chrono::Utc::now().timestamp();
-    let session = |aud: &str| {
-        json!({"iss":origin,"sub":UUID,"aud":aud,"iat":now,"exp":now + 600,"kind":"silicon",
-            "id":"si:fixture","fid":"fixture-family","mid":format!("{aud}:{UUID}")})
-    };
+    // Signing in never reads the registry, so this pool is never connected.
+    let db = PgPool::connect_lazy("postgres://unused@127.0.0.1:1/unused").unwrap();
+    let (app, origin, task) = accounts(&key, db).await;
 
     for aud in ["silicon-interfaces", "developer"] {
         let account = sign_in(&app, &sign(&key, &session(aud))).await.unwrap();
@@ -92,9 +87,13 @@ async fn only_a_current_developer_or_interfaces_session_signs_in() {
     let (signed, _) = good.rsplit_once('.').unwrap();
     let other = sign(&self::key(), &session("silicon-interfaces"));
     for (why, token) in [
-        ("expired", with("exp", json!(now - 600))),
+        (
+            "expired",
+            with("exp", json!(chrono::Utc::now().timestamp() - 600)),
+        ),
         ("another app's session", with("aud", json!("briefcase"))),
         ("another issuer", with("iss", json!("https://example.test"))),
+        ("the address as issuer", with("iss", json!(origin))),
         ("another account", with("sub", json!("someone-else"))),
         ("no token family", without("fid")),
         ("no membership", without("mid")),

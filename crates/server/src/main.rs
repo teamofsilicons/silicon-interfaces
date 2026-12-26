@@ -13,12 +13,16 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use silicon_accounts_client::{AccountsClient, VerifyOptions, verify_access_token};
+use silicon_interfaces_client::endpoints;
 use silicon_interfaces_core::*;
 use silicon_publishing_policy::{Permission, ResourceKind, ResourcePolicy};
 use sqlx::{PgPool, Row};
 use std::{collections::BTreeMap, sync::Arc};
 use uuid::Uuid;
 mod collaborators;
+mod links;
+#[cfg(test)]
+mod links_tests;
 mod rate_limit;
 mod recovery;
 mod registry;
@@ -31,12 +35,15 @@ mod uploads;
 struct App {
     db: PgPool,
     accounts: AccountsClient,
+    /// Who signs session tokens, as Accounts itself says. A name, not an address to call.
+    issuer: Arc<tokio::sync::OnceCell<String>>,
     http: reqwest::Client,
     config: Arc<Config>,
     cipher: Arc<Aes256Gcm>,
 }
 struct Config {
     organizations_url: Option<String>,
+    /// The Accounts backend.
     accounts_url: String,
     internal_token: String,
     cells_link_token: Option<String>,
@@ -152,8 +159,14 @@ async fn actor(app: &App, headers: &HeaderMap) -> Result<Account> {
     let token = bearer(headers)
         .ok_or_else(|| Error::new(401, "unauthenticated", "Sign in to manage interfaces."))?;
     let jwks = app.accounts.jwks().await.map_err(sdk_error)?;
-    let mut options = VerifyOptions::for_app("silicon-interfaces")
-        .with_issuer(app.config.accounts_url.trim_end_matches('/'));
+    let issuer = app
+        .issuer
+        .get_or_try_init(async || {
+            let discovery = app.accounts.oidc_discovery().await.map_err(sdk_error)?;
+            Ok::<_, Error>(discovery.issuer)
+        })
+        .await?;
+    let mut options = VerifyOptions::for_app("silicon-interfaces").with_issuer(issuer);
     options.audiences.push("developer".into());
     let claims = verify_access_token(&jwks, token, &options).map_err(|_| {
         Error::new(
@@ -306,7 +319,7 @@ async fn load(app: &App, id: &str) -> Result<Interface> {
         .fetch_optional(&app.db)
         .await?
         .ok_or_else(Error::missing)?;
-    Ok(serde_json::from_value(state)?)
+    app.config.interface(state)
 }
 async fn owned(app: &App, id: &str, a: &Account) -> Result<Interface> {
     let i = load(app, id).await?;
@@ -326,15 +339,18 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
     let database = std::env::var("INTERFACES_DATABASE_URL")?;
-    let accounts_url = std::env::var("INTERFACES_ACCOUNTS_URL")
-        .unwrap_or_else(|_| "https://accounts.teamofsilicons.com".into());
+    let accounts_url = endpoints::ACCOUNTS
+        .address(None, None)
+        .map_err(anyhow::Error::msg)?;
     let secret = std::env::var("INTERFACES_SEAL_KEY")?;
     anyhow::ensure!(
         secret.len() >= 32,
         "INTERFACES_SEAL_KEY must contain at least 32 characters"
     );
-    let public_url =
-        std::env::var("INTERFACES_PUBLIC_URL").unwrap_or_else(|_| "http://localhost:8670".into());
+    // A server that was not told its own address is a local one.
+    let public_url = endpoints::INTERFACES
+        .address(None, Some("http://localhost:8670"))
+        .map_err(anyhow::Error::msg)?;
     let db = sqlx::postgres::PgPoolOptions::new()
         .max_connections(10)
         .connect(&database)
@@ -357,8 +373,9 @@ async fn main() -> anyhow::Result<()> {
     );
     let config = Config {
         organizations_url: Some(
-            std::env::var("INTERFACES_ORGANIZATIONS_URL")
-                .unwrap_or_else(|_| "https://organizations.teamofsilicons.com".into()),
+            endpoints::ORGANIZATIONS
+                .address(None, None)
+                .map_err(anyhow::Error::msg)?,
         ),
         accounts_url: accounts_url.clone(),
         internal_token: std::env::var("ACCOUNTS_INTERNAL_TOKEN")?,
@@ -378,6 +395,7 @@ async fn main() -> anyhow::Result<()> {
     let app = App {
         db,
         accounts: AccountsClient::new(&accounts_url)?,
+        issuer: Default::default(),
         http: reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(20))
             .build()?,
@@ -390,7 +408,10 @@ async fn main() -> anyhow::Result<()> {
         .ok()
         .map(|value| value.parse::<std::net::IpAddr>())
         .transpose()?;
-    let limiter = rate_limit::Limiter::new(developer_proxy_ip);
+    let site_token = std::env::var("INTERFACES_SITE_TOKEN")
+        .ok()
+        .filter(|s| s.len() >= 32);
+    let limiter = rate_limit::Limiter::new(developer_proxy_ip, site_token);
     let routes = Router::new()
         .route("/health/ready", get(health))
         .merge(registry::routes())

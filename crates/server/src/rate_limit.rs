@@ -14,6 +14,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+use subtle::ConstantTimeEq;
 
 const WINDOW: Duration = Duration::from_secs(60);
 const CLIENT_LIMIT: u32 = 120;
@@ -95,16 +96,33 @@ impl Buckets {
 pub struct Limiter {
     buckets: Mutex<Buckets>,
     developer_ip: Option<IpAddr>,
+    site_token: Option<String>,
 }
 
 impl Limiter {
-    pub fn new(developer_ip: Option<IpAddr>) -> Arc<Self> {
+    pub fn new(developer_ip: Option<IpAddr>, site_token: Option<String>) -> Arc<Self> {
         Arc::new(Self {
             buckets: Mutex::new(Buckets {
                 clients: HashMap::new(),
                 last_prune: Instant::now(),
             }),
             developer_ip,
+            site_token,
+        })
+    }
+
+    /// The pages run on Vercel, where all visitors share a few changing addresses. A request with
+    /// the site's secret is counted against the visitor it names instead.
+    fn visitor(&self, headers: &HeaderMap) -> Option<Client> {
+        let given = headers.get("x-interfaces-site-token")?;
+        let expected = self.site_token.as_ref()?;
+        if !bool::from(given.as_bytes().ct_eq(expected.as_bytes())) {
+            return None;
+        }
+        let visitor = headers.get("x-interfaces-visitor")?.to_str().ok()?;
+        Some(Client {
+            ip: Some(visitor.parse().ok()?),
+            local_service: false,
         })
     }
 
@@ -128,7 +146,10 @@ pub async fn enforce(
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|p| p.0);
-    if !limiter.allow(client(peer, request.headers())) {
+    let client = limiter
+        .visitor(request.headers())
+        .unwrap_or_else(|| client(peer, request.headers()));
+    if !limiter.allow(client) {
         let mut response = (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error":{"code":"rate_limited","message":"Too many requests. Please try again shortly."}}))).into_response();
         response
             .headers_mut()
@@ -215,5 +236,25 @@ mod tests {
         assert_eq!(buckets.clients.len(), MAX_CLIENTS);
         assert!(buckets.allow(extra, 1, now, true));
         assert!(buckets.allow(extra, 1, now + WINDOW, false));
+    }
+
+    #[test]
+    fn only_the_sites_secret_lets_it_name_a_visitor() {
+        let secret = "fixture-site-token-of-32-characters";
+        let request = |token: &str, visitor: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-interfaces-site-token", token.parse().unwrap());
+            headers.insert("x-interfaces-visitor", visitor.parse().unwrap());
+            headers
+        };
+        let limiter = Limiter::new(None, Some(secret.into()));
+        let named = limiter.visitor(&request(secret, "203.0.113.9")).unwrap();
+        assert_eq!(named.ip, Some("203.0.113.9".parse().unwrap()));
+        assert!(!named.local_service);
+        assert_eq!(limiter.visitor(&request("wrong", "203.0.113.9")), None);
+        assert_eq!(limiter.visitor(&request(secret, "unknown")), None);
+        assert_eq!(limiter.visitor(&HeaderMap::new()), None);
+        let without = Limiter::new(None, None);
+        assert_eq!(without.visitor(&request("", "203.0.113.9")), None);
     }
 }

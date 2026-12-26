@@ -1,9 +1,10 @@
 use super::*;
 use std::sync::atomic::{AtomicU16, Ordering};
 #[derive(Clone)]
-struct Upstream {
-    failure: Arc<AtomicU16>,
-    receipts: Arc<tokio::sync::Mutex<BTreeMap<String, Value>>>,
+pub(crate) struct Upstream {
+    pub failure: Arc<AtomicU16>,
+    pub receipts: Arc<tokio::sync::Mutex<BTreeMap<String, Value>>>,
+    pub last_sync: Arc<tokio::sync::Mutex<Value>>,
 }
 async fn sync(
     State(mock): State<Upstream>,
@@ -12,6 +13,7 @@ async fn sync(
 ) -> Response {
     let key = headers["Idempotency-Key"].to_str().unwrap().to_owned();
     let failure = mock.failure.swap(0, Ordering::SeqCst);
+    *mock.last_sync.lock().await = body.clone();
     if failure == 504 {
         return (
             StatusCode::GATEWAY_TIMEOUT,
@@ -49,7 +51,9 @@ async fn reconcile_sync(
     };
     Json(json!({"status":status,"revision":body["revision"]})).into_response()
 }
-async fn setup(failure: u16) -> (App, Upstream, tokio::task::JoinHandle<()>, PgPool, String) {
+pub(crate) async fn setup(
+    failure: u16,
+) -> (App, Upstream, tokio::task::JoinHandle<()>, PgPool, String) {
     let admin_url = std::env::var("INTERFACES_TEST_ADMIN_URL")
         .expect("set INTERFACES_TEST_ADMIN_URL to isolated local PostgreSQL");
     let admin = PgPool::connect(&admin_url).await.unwrap();
@@ -64,7 +68,8 @@ async fn setup(failure: u16) -> (App, Upstream, tokio::task::JoinHandle<()>, PgP
     sqlx::migrate!("../../migrations").run(&db).await.unwrap();
     let mock = Upstream {
         failure: Arc::new(AtomicU16::new(failure)),
-        receipts: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
+        receipts: Default::default(),
+        last_sync: Default::default(),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -78,28 +83,32 @@ async fn setup(failure: u16) -> (App, Upstream, tokio::task::JoinHandle<()>, PgP
     let task = tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
     });
-    let config = Config {
-        organizations_url: None,
-        allow_local_urls: true,
-        accounts_url: origin.clone(),
-        internal_token: "test-only".into(),
-        cells_link_token: Some("test-only-cells-link-token-32-bytes".into()),
-        public_url: "http://localhost".into(),
-        data_dir: std::env::temp_dir(),
-        upload_quota_bytes: 1024 * 1024 * 1024,
-        upload_concurrency: 4,
-        upload_timeout: std::time::Duration::from_secs(60),
-    };
-    let app = App {
-        db,
-        accounts: AccountsClient::new(&origin).unwrap(),
-        http: reqwest::Client::new(),
-        config: Arc::new(config),
-        cipher: Arc::new(Aes256Gcm::new(&[7u8; 32].into())),
-    };
+    let app = app(db, &origin);
     (app, mock, task, admin, name)
 }
-fn actor_fixture() -> Account {
+/// The server's own state, with Accounts at `origin`.
+pub(crate) fn app(db: PgPool, origin: &str) -> App {
+    App {
+        db,
+        accounts: AccountsClient::new(origin).unwrap(),
+        issuer: Default::default(),
+        http: reqwest::Client::new(),
+        config: Arc::new(Config {
+            organizations_url: None,
+            allow_local_urls: true,
+            accounts_url: origin.into(),
+            internal_token: "test-only".into(),
+            cells_link_token: Some("test-only-cells-link-token-32-bytes".into()),
+            public_url: "http://localhost".into(),
+            data_dir: std::env::temp_dir(),
+            upload_quota_bytes: 1024 * 1024 * 1024,
+            upload_concurrency: 4,
+            upload_timeout: std::time::Duration::from_secs(60),
+        }),
+        cipher: Arc::new(Aes256Gcm::new(&[7u8; 32].into())),
+    }
+}
+pub(crate) fn actor_fixture() -> Account {
     Account {
         publishing: Default::default(),
         publishing_error: None,
@@ -110,10 +119,10 @@ fn actor_fixture() -> Account {
         pfp_url: None,
     }
 }
-fn proposed(a: &Account) -> Interface {
+pub(crate) fn proposed(a: &Account) -> Interface {
     serde_json::from_value(json!({"interface_id":"recovery-fixture","name":"Recovery fixture","app_ids":["dm"],"creators":[a],"revision":1})).unwrap()
 }
-fn headers() -> HeaderMap {
+pub(crate) fn headers() -> HeaderMap {
     let mut h = HeaderMap::new();
     h.insert("Idempotency-Key", "test-request".parse().unwrap());
     h
@@ -421,7 +430,12 @@ async fn unlink_rejection_retains_exact_pending_operation_for_retry() {
     assert_eq!(mock.receipts.lock().await.len(), 2); // creation plus one unlink operation
     cleanup(app, task, admin, name).await;
 }
-async fn cleanup(app: App, task: tokio::task::JoinHandle<()>, admin: PgPool, name: String) {
+pub(crate) async fn cleanup(
+    app: App,
+    task: tokio::task::JoinHandle<()>,
+    admin: PgPool,
+    name: String,
+) {
     task.abort();
     app.db.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE {name}")))
