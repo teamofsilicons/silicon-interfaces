@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Back up the Interface registry followed by its immutable upload files.
+"""Back up the Interface registry followed by the upload files in the old folder.
+
+Files since the move to S3 are only in the uploads bucket and not in this backup.
 
 Run as root on the dedicated host. A completed S3 manifest is written last;
 prefixes without one are incomplete and must not be used for restore.
@@ -101,7 +103,7 @@ def main():
         # the application does not remove committed uploads or their rows.
         listing = subprocess.check_output([
             "runuser", "-u", "postgres", "--", "psql", "-d", "silicon_interfaces",
-            "-Atqc", "SELECT path FROM uploads ORDER BY id",
+            "-Atqc", "SELECT path FROM uploads WHERE path<>'' ORDER BY id",
         ], text=True, env=pg_env)
         archive_uploads(data, files, listing)
 

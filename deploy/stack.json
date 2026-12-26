@@ -356,10 +356,7 @@
       }
     },
     "BaseUrl": {
-      "Value": "https://api.interfaces.teamofsilicons.com"
-    },
-    "CatalogUrl": {
-      "Value": "https://interfaces.teamofsilicons.com"
+      "Value": "https://backend.interfaces.teamofsilicons.com"
     }
   }
 }

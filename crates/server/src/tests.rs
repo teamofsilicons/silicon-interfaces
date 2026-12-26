@@ -1,9 +1,10 @@
 use super::*;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 #[derive(Clone)]
-struct Upstream {
-    failure: Arc<AtomicU16>,
-    receipts: Arc<tokio::sync::Mutex<BTreeMap<String, Value>>>,
+pub(crate) struct Upstream {
+    pub failure: Arc<AtomicU16>,
+    pub receipts: Arc<tokio::sync::Mutex<BTreeMap<String, Value>>>,
+    pub last_sync: Arc<tokio::sync::Mutex<Value>>,
 }
 async fn sync(
     State(mock): State<Upstream>,
@@ -12,6 +13,7 @@ async fn sync(
 ) -> Response {
     let key = headers["Idempotency-Key"].to_str().unwrap().to_owned();
     let failure = mock.failure.swap(0, Ordering::SeqCst);
+    *mock.last_sync.lock().await = body.clone();
     if failure == 504 {
         return (
             StatusCode::GATEWAY_TIMEOUT,
@@ -49,7 +51,32 @@ async fn reconcile_sync(
     };
     Json(json!({"status":status,"revision":body["revision"]})).into_response()
 }
-async fn setup(failure: u16) -> (App, Upstream, tokio::task::JoinHandle<()>, PgPool, String) {
+/// Counts the database queries that this thread makes: in a test, all of its tasks.
+#[derive(Clone, Default)]
+pub(crate) struct Queries(Arc<AtomicUsize>);
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Queries {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if event.metadata().target() == "sqlx::query" {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+impl Queries {
+    /// Counts until the guard is gone.
+    pub(crate) fn count() -> (Self, tracing::subscriber::DefaultGuard) {
+        use tracing_subscriber::prelude::*;
+        let queries = Self::default();
+        let subscriber = tracing_subscriber::registry().with(queries.clone());
+        (queries, subscriber.set_default())
+    }
+    /// The number since the last time.
+    pub(crate) fn take(&self) -> usize {
+        self.0.swap(0, Ordering::SeqCst)
+    }
+}
+
+/// A new, empty database, and the connection that can drop it again.
+pub(crate) async fn empty_database() -> (PgPool, PgPool, String) {
     let admin_url = std::env::var("INTERFACES_TEST_ADMIN_URL")
         .expect("set INTERFACES_TEST_ADMIN_URL to isolated local PostgreSQL");
     let admin = PgPool::connect(&admin_url).await.unwrap();
@@ -61,10 +88,17 @@ async fn setup(failure: u16) -> (App, Upstream, tokio::task::JoinHandle<()>, PgP
     let mut url = url::Url::parse(&admin_url).unwrap();
     url.set_path(&name);
     let db = PgPool::connect(url.as_str()).await.unwrap();
-    sqlx::migrate!("../../migrations").run(&db).await.unwrap();
+    (db, admin, name)
+}
+pub(crate) async fn setup(
+    failure: u16,
+) -> (App, Upstream, tokio::task::JoinHandle<()>, PgPool, String) {
+    let (db, admin, name) = empty_database().await;
+    migrate_database(&db).await.unwrap();
     let mock = Upstream {
         failure: Arc::new(AtomicU16::new(failure)),
-        receipts: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
+        receipts: Default::default(),
+        last_sync: Default::default(),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -74,32 +108,51 @@ async fn setup(failure: u16) -> (App, Upstream, tokio::task::JoinHandle<()>, PgP
             "/v1/internal/interfaces/sync/reconcile",
             post(reconcile_sync),
         )
+        .route(
+            "/v1/internal/interfaces/sync/ack",
+            post(async || Json(json!({"ok":true}))),
+        )
         .with_state(mock.clone());
     let task = tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
     });
-    let config = Config {
-        organizations_url: None,
-        allow_local_urls: true,
-        accounts_url: origin.clone(),
-        internal_token: "test-only".into(),
-        cells_link_token: Some("test-only-cells-link-token-32-bytes".into()),
-        public_url: "http://localhost".into(),
-        data_dir: std::env::temp_dir(),
-        upload_quota_bytes: 1024 * 1024 * 1024,
-        upload_concurrency: 4,
-        upload_timeout: std::time::Duration::from_secs(60),
-    };
-    let app = App {
-        db,
-        accounts: AccountsClient::new(&origin).unwrap(),
-        http: reqwest::Client::new(),
-        config: Arc::new(config),
-        cipher: Arc::new(Aes256Gcm::new(&[7u8; 32].into())),
-    };
+    let app = app(db, &origin).await;
+    let bucket = app.files.s3.create_bucket().bucket(&app.files.bucket);
+    bucket
+        .send()
+        .await
+        .expect("set INTERFACES_TEST_S3_URL to a stand-in for S3");
     (app, mock, task, admin, name)
 }
-fn actor_fixture() -> Account {
+/// The server's own state, with Accounts at `origin`.
+pub(crate) async fn app(db: PgPool, origin: &str) -> App {
+    // Without a stand-in for S3, only tests that store no file work.
+    let s3 = std::env::var("INTERFACES_TEST_S3_URL").unwrap_or("http://127.0.0.1:1".into());
+    let bucket = format!("test-{}", Uuid::new_v4());
+    App {
+        files: files::Files::connect(bucket, Some(s3)).await,
+        uploading: Default::default(),
+        health: Default::default(),
+        receipt_saved: Default::default(),
+        db,
+        accounts: AccountsClient::new(origin).unwrap(),
+        keys: Default::default(),
+        http: reqwest::Client::new(),
+        config: Arc::new(Config {
+            organizations_url: None,
+            allow_local_urls: true,
+            accounts_url: origin.into(),
+            internal_token: "test-only".into(),
+            cells_link_token: Some("test-only-cells-link-token-32-bytes".into()),
+            public_url: "http://localhost".into(),
+            upload_quota_bytes: 1024 * 1024 * 1024,
+            upload_concurrency: 4,
+            upload_timeout: std::time::Duration::from_secs(60),
+        }),
+        cipher: Arc::new(Aes256Gcm::new(&[7u8; 32].into())),
+    }
+}
+pub(crate) fn actor_fixture() -> Account {
     Account {
         publishing: Default::default(),
         publishing_error: None,
@@ -110,10 +163,10 @@ fn actor_fixture() -> Account {
         pfp_url: None,
     }
 }
-fn proposed(a: &Account) -> Interface {
+pub(crate) fn proposed(a: &Account) -> Interface {
     serde_json::from_value(json!({"interface_id":"recovery-fixture","name":"Recovery fixture","app_ids":["dm"],"creators":[a],"revision":1})).unwrap()
 }
-fn headers() -> HeaderMap {
+pub(crate) fn headers() -> HeaderMap {
     let mut h = HeaderMap::new();
     h.insert("Idempotency-Key", "test-request".parse().unwrap());
     h
@@ -421,7 +474,12 @@ async fn unlink_rejection_retains_exact_pending_operation_for_retry() {
     assert_eq!(mock.receipts.lock().await.len(), 2); // creation plus one unlink operation
     cleanup(app, task, admin, name).await;
 }
-async fn cleanup(app: App, task: tokio::task::JoinHandle<()>, admin: PgPool, name: String) {
+pub(crate) async fn cleanup(
+    app: App,
+    task: tokio::task::JoinHandle<()>,
+    admin: PgPool,
+    name: String,
+) {
     task.abort();
     app.db.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE {name}")))
@@ -884,109 +942,6 @@ async fn upload_quota_and_slots_are_enforced_across_concurrent_requests() {
     // bytes remain counted until their staged data has been cleaned up.
     assert!(uploads::reserve(&app, Uuid::new_v4(), 80).await.is_ok());
     cleanup(app, task, admin, name).await;
-}
-
-#[tokio::test]
-#[ignore = "requires isolated PostgreSQL; run with INTERFACES_TEST_ADMIN_URL and --ignored"]
-async fn upload_cleanup_preserves_committed_and_live_files() {
-    let (mut app, _, task, admin, name) = setup(0).await;
-    let dir = std::env::temp_dir().join(format!("interfaces-upload-test-{}", Uuid::new_v4()));
-    tokio::fs::create_dir(&dir).await.unwrap();
-    Arc::get_mut(&mut app.config).unwrap().data_dir = dir.clone();
-    let creator = actor_fixture();
-    let interface = proposed(&creator);
-    sqlx::query("INSERT INTO interfaces(interface_id,state,revision) VALUES($1,$2,1)")
-        .bind(&interface.interface_id)
-        .bind(serde_json::to_value(&interface).unwrap())
-        .execute(&app.db)
-        .await
-        .unwrap();
-    let committed = Uuid::new_v4();
-    tokio::fs::write(dir.join(committed.to_string()), b"committed")
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO uploads(id,interface_id,filename,content_type,category,size,sha256,path) VALUES($1,$2,'file','application/octet-stream','release',9,'hash',$3)")
-        .bind(committed).bind(&interface.interface_id).bind(dir.join(committed.to_string()).to_string_lossy().as_ref()).execute(&app.db).await.unwrap();
-    let old = uploads::reserve(&app, committed, 20).await.unwrap();
-    tokio::fs::write(dir.join(format!("{old}.part")), b"stale")
-        .await
-        .unwrap();
-    let orphan = Uuid::new_v4();
-    let orphan_reservation = uploads::reserve(&app, orphan, 20).await.unwrap();
-    tokio::fs::write(dir.join(orphan.to_string()), b"orphan")
-        .await
-        .unwrap();
-    tokio::fs::write(dir.join(format!("{orphan_reservation}.part")), b"stale")
-        .await
-        .unwrap();
-    let live_id = Uuid::new_v4();
-    let expired = uploads::reserve(&app, live_id, 20).await.unwrap();
-    let active = uploads::reserve(&app, live_id, 20).await.unwrap();
-    tokio::fs::write(dir.join(live_id.to_string()), b"live")
-        .await
-        .unwrap();
-    tokio::fs::write(dir.join(format!("{active}.part")), b"active")
-        .await
-        .unwrap();
-    sqlx::query(
-        "UPDATE upload_reservations SET expires_at=now()-interval '1 second' WHERE id=ANY($1)",
-    )
-    .bind(vec![old, orphan_reservation, expired])
-    .execute(&app.db)
-    .await
-    .unwrap();
-    uploads::sweep_expired(&app).await.unwrap();
-    assert_eq!(
-        tokio::fs::read(dir.join(committed.to_string()))
-            .await
-            .unwrap(),
-        b"committed"
-    );
-    assert!(!dir.join(orphan.to_string()).exists());
-    assert!(!dir.join(format!("{old}.part")).exists());
-    assert!(!dir.join(format!("{orphan_reservation}.part")).exists());
-    assert_eq!(
-        tokio::fs::read(dir.join(live_id.to_string()))
-            .await
-            .unwrap(),
-        b"live"
-    );
-    assert_eq!(
-        tokio::fs::read(dir.join(format!("{active}.part")))
-            .await
-            .unwrap(),
-        b"active"
-    );
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM upload_reservations")
-            .fetch_one(&app.db)
-            .await
-            .unwrap(),
-        1
-    );
-    tokio::fs::remove_dir_all(&dir).await.unwrap();
-    cleanup(app, task, admin, name).await;
-}
-
-#[tokio::test]
-async fn upload_stream_enforces_reserved_bytes_and_deadline() {
-    let path = std::env::temp_dir().join(format!("interfaces-stream-test-{}", Uuid::new_v4()));
-    let too_large = uploads::write_file(&path, axum::body::Body::from("12345"), 4)
-        .await
-        .unwrap_err();
-    assert_eq!(too_large.status, StatusCode::PAYLOAD_TOO_LARGE);
-    tokio::fs::remove_file(&path).await.unwrap();
-    let stalled = axum::body::Body::from_stream(futures_util::stream::pending::<
-        std::result::Result<Vec<u8>, std::io::Error>,
-    >());
-    let timed = uploads::before_deadline(
-        std::time::Duration::from_millis(25),
-        uploads::write_file(&path, stalled, 4),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(timed.status, StatusCode::REQUEST_TIMEOUT);
-    let _ = tokio::fs::remove_file(&path).await;
 }
 
 #[tokio::test]

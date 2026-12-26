@@ -11,37 +11,43 @@ deployment's secret/configuration manager:
 
 | Variable | Purpose |
 | --- | --- |
-| `INTERFACES_DATABASE_URL` | PostgreSQL database for the registry. Migrations run at startup. |
-| `INTERFACES_ACCOUNTS_URL` | Accounts issuer and API base URL. |
+| `INTERFACES_DATABASE_URL` | PostgreSQL database for the registry. `interfaces-api migrate` applies the migrations; `serve` never does. |
+| `SILICON_ACCOUNTS_BACKEND_URL` | Accounts backend, default `https://backend.accounts.teamofsilicons.com`. The issuer of session tokens is read from its `/.well-known/openid-configuration`. |
+| `SILICON_ORGANIZATIONS_BACKEND_URL` | Organizations backend, default `https://backend.organizations.teamofsilicons.com`. |
 | `ACCOUNTS_INTERNAL_TOKEN` | Shared internal-service credential accepted by Accounts. |
 | `INTERFACES_SEAL_KEY` | Stable random secret of at least 32 characters used to encrypt operation results. |
-| `INTERFACES_PUBLIC_URL` | Externally reachable API base used to construct upload/download URLs. |
-| `INTERFACES_DATA_DIR` | Persistent directory holding image and release bytes. |
-| `INTERFACES_BIND` | Listener, default `127.0.0.1:8670`. |
+| `SILICON_INTERFACES_BACKEND_URL` | This backend's own public address, used to construct upload/download URLs: `https://backend.interfaces.teamofsilicons.com` in production. |
+| `INTERFACES_UPLOADS_BUCKET` | S3 bucket holding image and release bytes. Region and access come from the usual AWS settings. |
+| `INTERFACES_S3_URL` | Only for tests: another address that speaks the language of S3. |
+| `INTERFACES_DATABASE_CONNECTIONS` | Most database connections of one server, default 5. |
+| `INTERFACES_THREADS` | Threads that do the work, default 2 (range 1–64). |
+| `TRUSTED_PROXY_NETWORKS` | Networks of the proxies in front, separated by commas. Only they may name the visitor in `X-Forwarded-For`. Empty: nobody. |
+| `INTERFACES_BIND` | Listener, default `0.0.0.0:8080`. |
 | `INTERFACES_ALLOW_LOCAL_URLS` | Leave unset in production; only `true` enables local listing URLs in fixture stacks. |
 | `INTERFACES_DEVELOPER_PROXY_IP` | Exact public source IP of the Developer host; gives that shared BFF a larger bounded request budget. Reverify it when the host changes. |
-| `INTERFACES_UPLOAD_QUOTA_BYTES` | Total committed and reserved upload bytes, default 10 GiB; minimum 512 MiB. Set below the actual available disk capacity with room for the database, filesystem and backups. |
+| `INTERFACES_SITE_TOKEN` | Optional secret of at least 32 characters, shared with the public catalog on Vercel. A request that carries it is counted against the visitor it names. |
+| `INTERFACES_UPLOAD_QUOTA_BYTES` | Total committed and reserved upload bytes, default 10 GiB; minimum 512 MiB. |
 | `INTERFACES_UPLOAD_CONCURRENCY` | Maximum simultaneous receiving/finalizing uploads across service instances, default 4 (range 1–64). |
 | `INTERFACES_UPLOAD_TIMEOUT_SECONDS` | Total upload deadline, default 900 seconds (range 30–3600). |
 
-The readiness endpoint is `GET /health/ready` and checks the database. The API
+`GET /healthz` says that the program runs. `GET /readyz` says whether it can work.
+`GET /health/ready` is older and only checks that the database answers. The API
 requires a Developer or Silicon Interfaces audience token for management and
 validates it with the official Accounts client and live userinfo. The public
 catalog does not receive management credentials.
 
-The API bounds per-client request rates and its in-memory client table. Ordinary
-clients receive 120 requests per minute; the configured Developer host and the
-local catalog have a larger 12,000-per-minute budget so a shared BFF does not
-get a small shared quota. Caddy must overwrite `X-Forwarded-For` with the actual
-remote address on both sites; the services only accept its single IP from a
-loopback peer and ignore forwarded headers from remote peers. Keep the API and
-catalog listeners on loopback and restrict access to that host. Limits are
-per process, not a distributed quota, and restart resets the window.
+Ordinary clients receive 120 requests per minute; the configured Developer host
+and local callers have a larger 12,000-per-minute budget so a shared BFF does not
+get a small shared quota. PostgreSQL counts over all servers. Each server counts
+in memory first, and this count alone applies while the database can't count.
+The visitor is the last address in `X-Forwarded-For` that is not in
+`TRUSTED_PROXY_NETWORKS`; the proxy must add the address it sees to the end of
+that header. The catalog runs on Vercel, whose addresses are shared and change,
+so it names each visitor and proves itself with `INTERFACES_SITE_TOKEN`.
 
-Run the catalog with Node 20+ using `node web/server.mjs`. Configure
-`INTERFACES_API_URL`, `DEVELOPER_URL`, `HOST`, and `PORT`. See
-[the catalog guide](../web/README.md). Terminate public HTTPS at the deployment's
-reverse proxy and allow the intended upload sizes (10 MiB images, 512 MiB releases).
+The backend serves no pages. The catalog runs on Vercel, or anywhere with
+Node 20+ using `node web/server.mjs`; see [the catalog guide](../web/README.md).
+Terminate the backend's public HTTPS at the deployment's reverse proxy and allow the intended upload sizes (10 MiB images, 512 MiB releases).
 
 Public `GET /v1/interfaces` returns published entries only, in updated order,
 with optional `q`, `limit` (1–100, default 50) and `offset` (0–100000). Its
@@ -50,20 +56,20 @@ previously assumed an unbounded response must request subsequent pages. The CLI
 offers `list --limit` and `list --offset`; the public site includes page links.
 Search is a case-insensitive literal substring over ID, name and description.
 Substring search can still scan published rows, so retain edge rate limiting.
-All API replicas sharing the registry database must also share the same upload
-directory. Upload reservations are coordinated in PostgreSQL before bytes are
+All API replicas sharing the registry database must also share the same uploads
+bucket. Upload reservations are coordinated in PostgreSQL before bytes are
 accepted; requests without a length reserve the category maximum. Failed or
-interrupted uploads retain their reserved capacity during a cleanup grace period.
-The cleanup worker removes abandoned temporary and uncommitted files after that
-period, while retaining active and committed uploads. Monitor free disk and the
-quota: the service returns 429 when upload slots are busy and 507 when capacity
-is exhausted. Committed uploads count toward the quota even when unpublished.
+interrupted uploads free their slot at once and keep their reserved capacity for
+five more minutes. Then the cleanup worker removes what they left in the bucket,
+while retaining active and committed uploads. The service returns 429 when upload
+slots are busy and 507 when the quota is used up. Committed uploads count toward
+the quota even when unpublished.
 
 ## Coordinated release
 
 Accounts, Apps, Cells, and the shared developer portal contain accompanying
 source changes. Deploy compatible APIs and migrations before enabling their new
-UI. The Developer BFF needs `INTERFACES_API_URL` and `CELLS_API_URL`. Cells needs
+UI. The Developer BFF needs `SILICON_INTERFACES_BACKEND_URL` and `CELLS_API_URL`. Cells needs
 its Accounts configuration and `CELLS_INTERFACES_URL`. The new Cells JS helper
 and Accounts SDK methods must be released before documentation can describe
 them as available in published packages.
@@ -80,7 +86,7 @@ No bulk rewrite of existing app descriptions or licenses is needed.
 
 ## Durable operations and recovery
 
-Keep PostgreSQL, the upload directory, and the encryption key together in the
+Keep PostgreSQL, the uploads bucket, and the encryption key together in the
 backup/restore plan. Losing the key prevents recovery of encrypted secret-bearing
 responses; replacing it is not a routine restart operation.
 

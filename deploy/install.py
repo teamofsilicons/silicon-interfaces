@@ -16,7 +16,6 @@ from pathlib import Path
 import pwd
 import re
 import shlex
-import shutil
 import stat
 import subprocess
 import tarfile
@@ -24,6 +23,9 @@ import tempfile
 import time
 import urllib.parse
 import urllib.request
+
+# The name this backend answers to.
+HOST = "backend.interfaces.teamofsilicons.com"
 
 
 def digest(path):
@@ -68,8 +70,8 @@ def unpack(archive, expected_hash, release_id, destination):
         regular = {member.name for member in members if member.isfile()} - {"manifest.json"}
         if regular != set(manifest["files"]):
             raise ValueError("Archive contents do not match the manifest")
-        required = {"bin/interfaces-api", "bin/node", "bin/caddy", "web-server.mjs", "install.py", "backup.py"}
-        if not required.issubset(regular) or not any(name.startswith("public/") for name in regular):
+        required = {"bin/interfaces-api", "bin/caddy", "install.py", "backup.py"}
+        if not required.issubset(regular):
             raise ValueError("Release is missing required files")
         bundle.extractall(destination, filter="data")
     for name, detail in manifest["files"].items():
@@ -108,6 +110,33 @@ def configure_cells_link(values, secret, prior, allow_change=False):
     if token is not None:
         result["INTERFACES_CELLS_LINK_TOKEN"] = token
     return result
+
+
+def site_token(secret):
+    """The optional secret that lets the pages on Vercel name the visitor a request is for."""
+    token = secret.get("INTERFACES_SITE_TOKEN")
+    if token is None:
+        return {}
+    others = [value for key, value in secret.items() if key != "INTERFACES_SITE_TOKEN"]
+    if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{32,512}", token) or token in others:
+        raise ValueError("Invalid site token")
+    return {"INTERFACES_SITE_TOKEN": token}
+
+
+def caddyfile():
+    """HTTPS for the backend. No pages: those are on Vercel."""
+    return """{
+    email lords@teamofsilicons.com
+}
+""" + HOST + """ {
+    request_body {
+        max_size 536870912
+    }
+    reverse_proxy 127.0.0.1:8670 {
+        header_up X-Forwarded-For {remote_host}
+    }
+}
+"""
 
 
 def acquire_operation_lock(path, inherited=None, *, owner=0):
@@ -173,6 +202,13 @@ WantedBy=multi-user.target
 """
 
 
+def as_service(binary, *arguments):
+    """Run a command of the new release like the service itself: its user, its settings, no more rights."""
+    run("systemd-run", "--wait", "--collect", "--quiet", "--property=User=interfaces-api", "--property=Group=interfaces-api",
+        "--property=EnvironmentFile=/etc/silicon-interfaces/api.env", "--property=NoNewPrivileges=true",
+        "--property=ProtectSystem=strict", "--property=ProtectHome=true", str(binary), *arguments)
+
+
 def wait_health(url):
     for _ in range(45):
         try:
@@ -192,6 +228,7 @@ def main():
     parser.add_argument("--release-id", required=True)
     parser.add_argument("--secret-arn", required=True)
     parser.add_argument("--bucket", required=True)
+    parser.add_argument("--uploads-bucket", required=True, help="The bucket for uploaded files; the host's role must be allowed to use it")
     parser.add_argument("--region", default="us-east-2")
     parser.add_argument("--initialize-empty", action="store_true", help="Explicitly initialize a brand-new registry; never use for recovery")
     parser.add_argument("--allow-cells-link-token-change", action="store_true", help="Permit a coordinated Cell link credential rotation")
@@ -201,8 +238,10 @@ def main():
         parser.error("run as root")
     if not re.fullmatch(r"[0-9a-f]{64}", args.sha256) or not re.fullmatch(r"[0-9a-f]{64}", args.release_id):
         parser.error("invalid release digest")
-    if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", args.bucket) or args.region != "us-east-2":
+    if any(not re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", bucket) for bucket in (args.bucket, args.uploads_bucket)) or args.region != "us-east-2":
         parser.error("invalid bucket or region")
+    if args.bucket == args.uploads_bucket:
+        parser.error("backups and uploads need different buckets")
     if not args.secret_arn.startswith("arn:aws:secretsmanager:us-east-2:234951665042:secret:"):
         parser.error("invalid runtime secret ARN")
     os.umask(0o077)
@@ -249,9 +288,9 @@ def main():
         if not developer_address.is_global:
             raise ValueError("Developer proxy address must be public")
         developer_ip = str(developer_address)
-        total = shutil.disk_usage("/var/lib").total
-        if quota < 512 * 1024**2 or quota > total // 3:
-            raise ValueError("Upload quota must be at least 512 MiB and no more than one third of disk capacity")
+        if quota < 512 * 1024**2:
+            raise ValueError("Upload quota must be at least 512 MiB")
+        # Where uploads were before they moved to the bucket. Nothing writes here any more.
         data = Path("/var/lib/silicon-interfaces/uploads")
         existing_env = Path("/etc/silicon-interfaces/api.env")
         prior = {}
@@ -265,8 +304,9 @@ def main():
                 raise RuntimeError("Seal key or database changed; use an explicit recovery procedure")
         # Validate before stopping any service or taking the pre-migration backup.
         cells_link = configure_cells_link({}, secret, prior, args.allow_cells_link_token_change)
+        site = site_token(secret)
         run("cloud-init", "status", "--wait", stdout=subprocess.DEVNULL)
-        for user in ("interfaces-api", "interfaces-web", "interfaces-caddy"):
+        for user in ("interfaces-api", "interfaces-caddy"):
             try:
                 pwd.getpwnam(user)
             except KeyError:
@@ -299,21 +339,23 @@ def main():
         if has_db:
             # Fence public traffic and all writers until the new database and
             # upload snapshot has completed; do not admit traffic mid-upgrade.
-            run("systemctl", "stop", "interfaces-caddy", "interfaces-web", "interfaces-api")
+            run("systemctl", "stop", "interfaces-caddy", "interfaces-api")
             subprocess.run(["python3", str(stage / "backup.py"), "--bucket", args.bucket, "--region", args.region, "--lock-fd", str(lock_fd)], check=True, pass_fds=(lock_fd,))
         run("install", "-d", "-m", "750", "-o", "interfaces-api", "-g", "interfaces-api", str(data))
         Path("/etc/silicon-interfaces").mkdir(mode=0o700, parents=True, exist_ok=True)
         values = {
             "INTERFACES_DATABASE_URL": database, "INTERFACES_SEAL_KEY": seal,
             "ACCOUNTS_INTERNAL_TOKEN": token,
-            "INTERFACES_ACCOUNTS_URL": "https://accounts.teamofsilicons.com",
-            "INTERFACES_PUBLIC_URL": "https://api.interfaces.teamofsilicons.com",
-            "INTERFACES_DATA_DIR": str(data), "INTERFACES_BIND": "127.0.0.1:8670",
+            "SILICON_INTERFACES_BACKEND_URL": "https://" + HOST,
+            "INTERFACES_UPLOADS_BUCKET": args.uploads_bucket, "AWS_REGION": args.region, "INTERFACES_BIND": "127.0.0.1:8670",
+            # Caddy on this host is the only proxy.
+            "TRUSTED_PROXY_NETWORKS": "127.0.0.1/32,::1/128",
             "INTERFACES_UPLOAD_QUOTA_BYTES": str(quota),
             "INTERFACES_UPLOAD_CONCURRENCY": "4", "INTERFACES_UPLOAD_TIMEOUT_SECONDS": "900",
             "INTERFACES_DEVELOPER_PROXY_IP": developer_ip,
         }
         values.update(cells_link)
+        values.update(site)
         atomic_write(existing_env, environment(values), 0o600)
         for path in stage.rglob("*"):
             path.chmod(0o755 if path.is_dir() or path.parent.name == "bin" else 0o644)
@@ -326,34 +368,29 @@ def main():
         next_link.unlink(missing_ok=True)
         next_link.symlink_to(release)
         os.replace(next_link, current)
-        api_unit = service("Silicon Interfaces API", "interfaces-api", str(current / "bin/interfaces-api"),
-                           "ReadWritePaths=/var/lib/silicon-interfaces\n", "EnvironmentFile=/etc/silicon-interfaces/api.env\n")
-        # Node resolves the module path through symlinks; use the immutable path
-        # so the catalog's direct-entry check matches import.meta.url.
-        web_unit = service("Silicon Interfaces catalog", "interfaces-web", str(current / "bin/node") + " " + str(release / "web-server.mjs"),
-                           extra="Environment=HOST=127.0.0.1\nEnvironment=PORT=8671\nEnvironment=INTERFACES_API_URL=http://127.0.0.1:8670\n")
+        api_unit = service("Silicon Interfaces API", "interfaces-api", str(current / "bin/interfaces-api") + " serve",
+                           extra="EnvironmentFile=/etc/silicon-interfaces/api.env\n")
         caddy_unit = service("Silicon Interfaces HTTPS", "interfaces-caddy", str(current / "bin/caddy") + " run --config /etc/silicon-interfaces-caddy/Caddyfile --adapter caddyfile",
                              "ReadWritePaths=/var/lib/interfaces-caddy\n", "Environment=HOME=/var/lib/interfaces-caddy\nAmbientCapabilities=CAP_NET_BIND_SERVICE\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE\n")
-        for name, content in (("interfaces-api", api_unit), ("interfaces-web", web_unit), ("interfaces-caddy", caddy_unit)):
+        for name, content in (("interfaces-api", api_unit), ("interfaces-caddy", caddy_unit)):
             atomic_write("/etc/systemd/system/" + name + ".service", content)
-        caddy = """{\n    email lords@teamofsilicons.com\n}\napi.interfaces.teamofsilicons.com {\n    request_body {\n        max_size 536870912\n    }\n    reverse_proxy 127.0.0.1:8670 {\n        header_up X-Forwarded-For {remote_host}\n    }\n}\ninterfaces.teamofsilicons.com {\n    reverse_proxy 127.0.0.1:8671 {\n        header_up X-Forwarded-For {remote_host}\n    }\n}\n"""
         caddy_dir = Path("/etc/silicon-interfaces-caddy")
         caddy_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
         caddy_dir.chmod(0o755)
-        atomic_write("/etc/silicon-interfaces-caddy/Caddyfile", caddy)
+        atomic_write("/etc/silicon-interfaces-caddy/Caddyfile", caddyfile())
         run(str(current / "bin/caddy"), "validate", "--config", "/etc/silicon-interfaces-caddy/Caddyfile", "--adapter", "caddyfile", stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         backup_unit = "[Unit]\nDescription=Back up Silicon Interfaces\n[Service]\nType=oneshot\nUser=root\nUMask=0077\nExecStart=/usr/bin/python3 /opt/silicon-interfaces/current/backup.py --bucket " + args.bucket + " --region " + args.region + "\n"
         timer = "[Unit]\nDescription=Daily Silicon Interfaces backup\n[Timer]\nOnCalendar=daily\nRandomizedDelaySec=15m\nPersistent=true\n[Install]\nWantedBy=timers.target\n"
         atomic_write("/etc/systemd/system/interfaces-backup.service", backup_unit)
         atomic_write("/etc/systemd/system/interfaces-backup.timer", timer)
         run("systemctl", "daemon-reload")
-        run("systemctl", "enable", "interfaces-api", "interfaces-web")
-        run("systemctl", "restart", "interfaces-api", "interfaces-web")
-        wait_health("http://127.0.0.1:8670/health/ready")
-        wait_health("http://127.0.0.1:8671/")
-        migrations = run("runuser", "-u", "postgres", "--", "psql", "-d", "silicon_interfaces", "-Atqc", "SELECT string_agg(version::text, ',' ORDER BY version) FROM _sqlx_migrations WHERE success AND version BETWEEN 1 AND 8", text=True, capture_output=True, env=postgres_env()).stdout.strip()
-        if migrations != "1,2,3,4,5,6,7,8":
-            raise RuntimeError("Required registry migrations were not applied")
+        run("systemctl", "enable", "interfaces-api")
+        as_service(release / "bin/interfaces-api", "migrate")
+        # Copies what is not in the bucket yet, and compares everything. It only reads the folder.
+        as_service(release / "bin/interfaces-api", "move-data", "--from", str(data))
+        run("systemctl", "restart", "interfaces-api")
+        wait_health("http://127.0.0.1:8670/readyz")
+        migrations = run("runuser", "-u", "postgres", "--", "psql", "-d", "silicon_interfaces", "-Atqc", "SELECT string_agg(version::text, ',' ORDER BY version) FROM _sqlx_migrations WHERE success", text=True, capture_output=True, env=postgres_env()).stdout.strip()
         subprocess.run(["python3", str(release / "backup.py"), "--bucket", args.bucket, "--region", args.region, "--lock-fd", str(lock_fd)], check=True, pass_fds=(lock_fd,))
         run("systemctl", "enable", "interfaces-caddy", "interfaces-backup.timer")
         run("systemctl", "restart", "interfaces-caddy")

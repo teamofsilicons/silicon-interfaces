@@ -1,0 +1,89 @@
+name: Server tests
+
+# All Rust tests and the lints, on the kind of machine the pods run on: for every pull request and every push to main.
+# A pull request that changes nothing here still gets its green result, so that a locked main can wait for "Server".
+# backend.yml tests the finished image.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# Pull requests: a new push stops the older run. main: every push is tested to the end.
+concurrency:
+  group: pod-server-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  server:
+    name: Server
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2 # the commit before, to see what changed
+      - name: Did anything change that these tests look at?
+        id: changed
+        run: |
+          # GitHub checks out a pull request as if it were merged, so the commit before is the branch it goes into.
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] && git diff --quiet HEAD^1 HEAD -- crates migrations vendor \
+            'Cargo.*' rust-toolchain.toml deploy/pods/with-services.sh .github/workflows/pod-server.yml
+          then
+            echo "::notice::Nothing of the server changed, so there is nothing to test."
+          else
+            echo "server=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install the toolchain in rust-toolchain.toml
+        if: steps.changed.outputs.server
+        run: rustup toolchain install
+      - if: steps.changed.outputs.server
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Also after a failed test, so that the next run is fast.
+          cache-on-failure: true
+      - name: Formatting
+        if: steps.changed.outputs.server
+        run: cargo fmt --check
+      # The tests marked "ignored" are the ones that need the database and the stand-in for S3.
+      - name: Tests, with a database and a stand-in for S3
+        if: steps.changed.outputs.server
+        shell: bash # stops when any part of a pipe fails
+        run: >-
+          deploy/pods/with-services.sh cargo test --workspace --locked --no-fail-fast --
+          --include-ignored --show-output 2>&1 | tee "$RUNNER_TEMP/tests.txt"
+      # Likely mistakes stop it. Questions of style only stand in the log.
+      - name: Lints
+        if: ${{ !cancelled() && steps.changed.outputs.server }}
+        shell: bash
+        run: cargo clippy --workspace --all-targets --locked --no-deps 2>&1 | tee -a "$RUNNER_TEMP/tests.txt"
+      # The result of a run is easier to get than its log, so it says what is wrong.
+      - name: Say what failed
+        if: failure()
+        shell: python
+        run: |
+          import os, re
+          with open(os.environ["RUNNER_TEMP"] + "/tests.txt", encoding="utf8") as file:
+              log = re.sub(r"\x1b\[[0-9;]*m", "", file.read())
+          # An error of the compiler ends with an empty line. Lines with only a bar say nothing.
+          found = [
+              re.sub(r"\n +\|(?=\n|$)", "", error)
+              for error in re.findall(r"^error.*?(?=\n\n|\Z)", log, re.M | re.S)
+              if not re.match(r"error: (could not compile|test failed|aborting|\d+ target)", error)
+          ]
+          for test in re.findall(r"^test (\S+).* \.\.\. FAILED$", log, re.M):
+              said = re.search(rf"^---- {re.escape(test)} stdout ----$(.*?)(?=^---- |^failures:|\Z)", log, re.M | re.S)
+              said = said[1] if said else ""
+              found.append(f"{test}: {said[max(said.find('panicked at'), 0):].strip()[:700]}")
+          # Four marks at most, as full as they may be.
+          marks = [""]
+          for text in found or [log[-1400:]]:
+              text = text[:1400]
+              if marks[-1] and len(marks[-1]) + len(text) > 1400:
+                  marks.append("")
+              marks[-1] += text + "\n"
+          for mark in marks[:4]:
+              print("::error::" + mark.strip().replace("%", "%25").replace("\r", "").replace("\n", "%0A"))

@@ -172,25 +172,8 @@ pub(crate) async fn list(
     let mine = q.get("mine").is_some_and(|v| v == "true");
     if mine {
         let a = actor(&app, &headers).await?;
-        let rows: Vec<Value> = sqlx::query_scalar(
-            "SELECT state FROM interfaces ORDER BY updated_at DESC, interface_id",
-        )
-        .fetch_all(&app.db)
-        .await?;
         let deleted = q.get("deleted").is_some_and(|v| v == "true");
-        let mut interfaces = Vec::new();
-        for state in rows {
-            let i: Interface = serde_json::from_value(state)?;
-            if deleted {
-                if let Some(at) = i.deleted_at
-                    && i.has_permission(&a, Permission::Manage)
-                {
-                    interfaces.push(json!({"interface_id":i.interface_id,"name":i.name,"revision":i.revision,"deleted_at":at,"restore_until":at+RECOVERY_SECONDS}));
-                }
-            } else if i.permits(&a, Permission::Read) {
-                interfaces.push(management_view(&app, &i, &a).await?);
-            }
-        }
+        let interfaces = managed(&app, &a, deleted).await?;
         return Ok(Json(json!({"interfaces":interfaces})));
     }
     let limit = parse_page(&q, "limit", 50, 1, 100)?;
@@ -201,7 +184,7 @@ pub(crate) async fn list(
         let rows:Vec<Value>=sqlx::query_scalar("SELECT state FROM interfaces WHERE state->>'deleted_at' IS NULL AND state->>'published'='true' AND strpos(lower(concat_ws(' ',interface_id,state->>'name',state->>'description')),$1)>0 ORDER BY updated_at DESC,interface_id ASC").bind(&search).fetch_all(&app.db).await?;
         let mut visible = Vec::new();
         for state in rows {
-            let i: Interface = serde_json::from_value(state)?;
+            let i = app.config.interface(state)?;
             if i.visible(Some(&viewer))
                 && q.get("organization_id")
                     .is_none_or(|org| i.organization_id.as_ref() == Some(org))
@@ -222,7 +205,7 @@ pub(crate) async fn list(
     let has_more = rows.len() > limit as usize;
     let mut interfaces = Vec::with_capacity(rows.len().min(limit as usize));
     for state in rows.into_iter().take(limit as usize) {
-        let i: Interface = serde_json::from_value(state)?;
+        let i = app.config.interface(state)?;
         interfaces.push(i.public_view_filtered(app.config.allow_local_urls));
     }
     Ok(Json(
@@ -266,10 +249,10 @@ async fn show(
         None
     };
     if let Some(a) = &viewer {
-        if i.permits(&a, Permission::Read) {
-            return Ok(Json(
-                json!({"interface":management_view(&app,&i,&a).await?}),
-            ));
+        if i.permits(a, Permission::Read) {
+            let pending: Option<(String, String)> = sqlx::query_as("SELECT o.action,o.actor_uuid FROM interfaces i JOIN operations o ON i.pending_operation=o.id WHERE i.interface_id=$1")
+                .bind(&id).fetch_optional(&app.db).await?;
+            return Ok(Json(json!({"interface":management_view(&i,a,pending)?})));
         }
     }
     if !i.visible(viewer.as_ref()) {
@@ -432,7 +415,7 @@ async fn readiness(
     let missing = i.readiness();
     Ok(Json(json!({"ready":missing.is_empty(),"missing":missing})))
 }
-const RECOVERY_SECONDS: i64 = 30 * 24 * 60 * 60;
+pub(crate) const RECOVERY_SECONDS: i64 = 30 * 24 * 60 * 60;
 
 async fn delete_interface(
     State(app): State<App>,
@@ -746,7 +729,7 @@ fn operation_response(app: &App, saved: &str) -> Result<Value> {
             "This Cell-link operation was safely cancelled. Start a new selection.",
         ));
     }
-    Ok(response)
+    Ok(app.config.current_links(response))
 }
 
 /// Persist the intent before remote synchronization. Retries resume the same remote
@@ -788,13 +771,14 @@ pub async fn mutate(
             ));
         }
         if let Some(saved) = old.get::<Option<String>, _>("response_cipher") {
-            require_operation(&lock_owned(&mut tx, id, a).await?, a, action)?;
+            require_operation(&lock_owned(app, &mut tx, id, a).await?, a, action)?;
             let response = operation_response(app, &saved)?;
             tx.commit().await?;
             return Ok(response);
         }
         (
             old.get::<Uuid, _>("id"),
+            // Accounts compares a retry with the first try, so its links stay as they were saved.
             serde_json::from_value::<Interface>(old.get::<Value, _>("proposed_state"))?,
         )
     } else {
@@ -804,7 +788,7 @@ pub async fn mutate(
             sqlx::query("INSERT INTO interfaces(interface_id,state,revision,pending_operation) VALUES($1,$2,0,$3)").bind(id).bind(&value).bind(op_id).execute(&mut *tx).await?;
         } else {
             let row=sqlx::query("SELECT state,revision,pending_operation FROM interfaces WHERE interface_id=$1 FOR UPDATE").bind(id).fetch_one(&mut *tx).await?;
-            let current: Interface = serde_json::from_value(row.get("state"))?;
+            let current = app.config.interface(row.get("state"))?;
             require_operation(&current, a, action)?;
             if row.get::<i64, _>("revision") != proposed.revision - 1 {
                 return Err(Error::conflict(
@@ -878,7 +862,7 @@ async fn complete_operation(
         response["interface_secret"] = secret.clone();
     }
     let mut tx = app.db.begin().await?;
-    require_operation(&lock_owned(&mut tx, id, a).await?, a, action)?;
+    require_operation(&lock_owned(app, &mut tx, id, a).await?, a, action)?;
     sqlx::query("SELECT id FROM operations WHERE id=$1 FOR UPDATE")
         .bind(op_id)
         .fetch_one(&mut *tx)
@@ -915,7 +899,8 @@ async fn complete_operation(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    Ok(response)
+    app.receipt_saved.notify_one();
+    Ok(app.config.current_links(response))
 }
 
 async fn replay(
@@ -934,7 +919,7 @@ async fn replay(
         )?)
     );
     let mut tx = app.db.begin().await?;
-    require_operation(&lock_owned(&mut tx, id, a).await?, a, action)?;
+    require_operation(&lock_owned(app, &mut tx, id, a).await?, a, action)?;
     let row = sqlx::query(
         "SELECT request_hash,response_cipher FROM operations WHERE actor_uuid=$1 AND key=$2",
     )
@@ -959,6 +944,7 @@ async fn replay(
 }
 
 async fn lock_owned(
+    app: &App,
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     id: &str,
     a: &Account,
@@ -969,7 +955,7 @@ async fn lock_owned(
             .fetch_optional(&mut **tx)
             .await?
             .ok_or_else(Error::missing)?;
-    let current: Interface = serde_json::from_value(state)?;
+    let current = app.config.interface(state)?;
     if a.app_audience != CELL_CLEANUP_AUDIENCE
         && !current.permits(a, Permission::Read)
         && !(current.deleted_at.is_some() && current.has_permission(a, Permission::Manage))
@@ -1136,6 +1122,7 @@ async fn reconcile_pending_cell_link(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    app.receipt_saved.notify_one();
     Ok(())
 }
 
@@ -1375,11 +1362,50 @@ pub(crate) async fn cells_unlink(
     Ok(Json(json!({"status":"unlinked","revision":revision})))
 }
 
-async fn management_view(app: &App, i: &Interface, a: &Account) -> Result<Value> {
-    let pending=sqlx::query("SELECT o.action,o.actor_uuid FROM interfaces i JOIN operations o ON i.pending_operation=o.id WHERE i.interface_id=$1").bind(&i.interface_id).fetch_optional(&app.db).await?;
+/// What `a` works on, or what `a` could restore. The query finds everything that names the person or
+/// one of their organizations. What they may really see, the same rules decide as for one interface.
+pub(crate) async fn managed(app: &App, a: &Account, deleted: bool) -> Result<Vec<Value>> {
+    let organizations: Vec<&str> = a
+        .publishing
+        .organizations
+        .iter()
+        .map(|o| o.org_id.as_str())
+        .collect();
+    let rows: Vec<(Value, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT i.state,o.action,o.actor_uuid FROM interfaces i LEFT JOIN operations o ON o.id=i.pending_operation
+         WHERE i.state->'creators' @> $1 OR i.state->>'organization_id'=ANY($2) OR i.state->'author_organizations' ?| $2
+         ORDER BY i.updated_at DESC,i.interface_id",
+    )
+    .bind(json!([{"uuid":a.uuid}]))
+    .bind(organizations)
+    .fetch_all(&app.db)
+    .await?;
+    let mut interfaces = Vec::new();
+    for (state, action, by) in rows {
+        let i = app.config.interface(state)?;
+        if deleted {
+            if let Some(at) = i.deleted_at
+                && i.has_permission(a, Permission::Manage)
+            {
+                interfaces.push(json!({"interface_id":i.interface_id,"name":i.name,"revision":i.revision,"deleted_at":at,"restore_until":at+RECOVERY_SECONDS}));
+            }
+        } else if i.permits(a, Permission::Read) {
+            interfaces.push(management_view(&i, a, action.zip(by))?);
+        }
+    }
+    Ok(interfaces)
+}
+/// `pending` is the action that waits for Accounts, and who started it.
+pub(crate) fn management_view(
+    i: &Interface,
+    a: &Account,
+    pending: Option<(String, String)>,
+) -> Result<Value> {
     let mut v = serde_json::to_value(i)?;
     v["permissions"] = json!({"read":i.permits(a,Permission::Read),"edit":i.permits(a,Permission::Edit),"publish":i.permits(a,Permission::Publish),"manage":i.permits(a,Permission::Manage)});
-    v["pending_operation"]=pending.map(|r|json!({"action":r.get::<String,_>("action"),"can_resume":r.get::<String,_>("actor_uuid")==a.uuid})).unwrap_or(Value::Null);
+    v["pending_operation"] = pending
+        .map(|(action, by)| json!({"action":action,"can_resume":by==a.uuid}))
+        .unwrap_or(Value::Null);
     Ok(v)
 }
 async fn resume(
@@ -1399,7 +1425,7 @@ pub async fn resume_operation(app: &App, a: &Account, id: &str, key: &str) -> Re
         .bind(format!("resume:{}:{key}", a.uuid))
         .execute(&mut *tx)
         .await?;
-    let current = lock_owned(&mut tx, id, a).await?;
+    let current = lock_owned(app, &mut tx, id, a).await?;
     let receipt = sqlx::query(
         "SELECT target_id,operation_id FROM operation_resumes WHERE actor_uuid=$1 AND key=$2",
     )
@@ -1445,6 +1471,7 @@ pub async fn resume_operation(app: &App, a: &Account, id: &str, key: &str) -> Re
         return Ok(response);
     }
     tx.commit().await?;
+    // Its links stay as they were saved, see `mutate`.
     let i: Interface = serde_json::from_value(row.get("proposed_state"))?;
     complete_operation(
         app,

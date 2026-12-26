@@ -12,9 +12,10 @@ const fixture = {
 };
 
 test('public catalog fetches live API data and handles discovery failures', async t => {
-  let apiMode='ok', receivedQuery, receivedOffset, receivedLimit;
+  let apiMode='ok', receivedQuery, receivedOffset, receivedLimit, receivedHeaders;
   const api = createServer((req,res) => {
-    const url = new URL(req.url, 'http://localhost'); receivedQuery=url.searchParams.get('q'); receivedOffset=url.searchParams.get('offset'); receivedLimit=url.searchParams.get('limit');
+    const url = new URL(req.url, 'http://localhost'); receivedQuery=url.searchParams.get('q'); receivedOffset=url.searchParams.get('offset'); receivedLimit=url.searchParams.get('limit'); receivedHeaders=req.headers;
+    if (apiMode === 'redirect') {res.writeHead(302,{location:'/v1/interfaces'}).end();return;}
     if (apiMode === 'failure') {res.writeHead(500).end();return;}
     res.setHeader('content-type','application/json');
     if (url.pathname === '/v1/interfaces') res.end(JSON.stringify(apiMode === 'invalid' ? {wrong:[]} : {interfaces:apiMode === 'empty' ? [] : [fixture,{...fixture,interface_id:'draft',published:false}],pagination:{has_more:apiMode === 'pages'}}));
@@ -22,7 +23,7 @@ test('public catalog fetches live API data and handles discovery failures', asyn
     else res.writeHead(404).end();
   });
   api.listen(0,'127.0.0.1');await once(api,'listening');
-  process.env.INTERFACES_API_URL=`http://127.0.0.1:${api.address().port}`;
+  process.env.SILICON_INTERFACES_BACKEND_URL=`http://127.0.0.1:${api.address().port}`;
   const {handle,safeUrl,renderDetail,clientAddress,createRateLimiter} = await import('./server.mjs');
   const site=createServer(handle);site.listen(0,'127.0.0.1');await once(site,'listening');
   t.after(()=>{site.close();api.close();});
@@ -74,6 +75,36 @@ test('public catalog fetches live API data and handles discovery failures', asyn
       const uiCss=await fetch(`${url}/ui.css`,{headers});assert.equal(uiCss.status,200);assert.match(uiCss.headers.get('content-type'),/^text\/css/);
       assert.equal((await fetch(url,{headers:{'x-forwarded-for':'203.0.113.26'}})).status,200);
     } finally {limited.close();}
+  });
+  await t.test('the Vercel entry serves the same pages and names its visitor only with the secret', async()=>{
+    const {default:entry} = await import('./api/index.mjs');
+    const vercel=createServer(entry);vercel.listen(0,'127.0.0.1');await once(vercel,'listening');
+    const url=`http://127.0.0.1:${vercel.address().port}`, headers={'x-forwarded-for':'203.0.113.40'};
+    try {
+      let response=await fetch(`${url}/?q=potato`,{headers});
+      assert.equal(response.status,200);assert.match(await response.text(),/interfaces\/potato/);assert.equal(receivedQuery,'potato');
+      assert.equal(receivedHeaders['x-interfaces-visitor'],undefined);assert.equal(receivedHeaders['x-interfaces-site-token'],undefined);
+      process.env.INTERFACES_SITE_TOKEN='fixture-site-token';
+      response=await fetch(`${url}/interfaces/potato`,{headers});const body=await response.text();
+      assert.equal(response.status,200);assert.doesNotMatch(body,/fixture-site-token/);
+      assert.equal(receivedHeaders['x-interfaces-visitor'],'203.0.113.40');assert.equal(receivedHeaders['x-interfaces-site-token'],'fixture-site-token');
+      apiMode='redirect';assert.equal((await fetch(url,{headers})).status,503);
+    } finally {delete process.env.INTERFACES_SITE_TOKEN;apiMode='ok';vercel.close();}
+  });
+  await t.test('addresses are read for every page, and only https leaves this computer', async()=>{
+    const {interfacesBackend,developersSite,teamSite} = await import('./endpoints.mjs');
+    assert.equal(teamSite(),'https://teamofsilicons.com');assert.equal(developersSite(),'https://developers.teamofsilicons.com');
+    const backend=process.env.SILICON_INTERFACES_BACKEND_URL;assert.equal(interfacesBackend(),backend);
+    try {
+      process.env.SILICON_DEVELOPERS_URL='https://developers.example.com/';
+      const page=await (await fetch(base)).text();
+      assert.equal(page.match(/href="https:\/\/developers\.example\.com\/interfaces"/g).length,3);assert.doesNotMatch(page,/developers\.teamofsilicons\.com/);
+      for (const bad of ['http://backend.example.com','https://me:hunter2@example.com','https://example.com?a=hunter2','example.com']) {
+        process.env.SILICON_INTERFACES_BACKEND_URL=bad;
+        assert.throws(interfacesBackend,error=>error.message.startsWith('SILICON_INTERFACES_BACKEND_URL must be') && !error.message.includes('hunter2'));
+      }
+      delete process.env.SILICON_INTERFACES_BACKEND_URL;assert.equal(interfacesBackend(),'https://backend.interfaces.teamofsilicons.com');
+    } finally {delete process.env.SILICON_DEVELOPERS_URL;process.env.SILICON_INTERFACES_BACKEND_URL=backend;}
   });
   await t.test('detail shows real images, website, release and download', async()=>{
     const response=await fetch(`${base}/interfaces/potato`);const body=await response.text();

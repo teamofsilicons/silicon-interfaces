@@ -17,30 +17,15 @@ jobs:
     name: Rust
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    services:
-      # A throwaway database for the tests, the same major version as production.
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_HOST_AUTH_METHOD: trust
-        ports:
-          - 127.0.0.1:5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install the toolchain in rust-toolchain.toml
         run: rustup toolchain install
-      # The tests marked "ignored" are the ones that need the database above.
+      # The tests marked "ignored" are the ones that need the database and the stand-in for S3.
       - name: Tests, including the database tests
-        env:
-          INTERFACES_TEST_ADMIN_URL: postgres://postgres@127.0.0.1:5432/postgres
-        run: cargo test --workspace --locked -- --include-ignored
+        run: deploy/pods/with-services.sh cargo test --workspace --locked -- --include-ignored
       - name: Formatting
         run: cargo fmt --check
 

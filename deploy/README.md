@@ -4,27 +4,29 @@ Last updated: 2026-12-26
 
 ## What this is
 
-The tools that put the backend and the catalog on their own AWS server, and back it
-up. A person runs them; nothing here runs by itself except the daily backup.
+The tools that put the backend on its own AWS server, and back it up. A person runs
+them; nothing here runs by itself except the daily backup. The pages are not here:
+they run on Vercel, see [the catalog guide](../web/README.md).
 
 | File | What it does |
 | --- | --- |
 | `stack.json` | The AWS server, disk, fixed IP, permissions and backup bucket |
-| `package.py` | Packs the built backend, Node, Caddy and the site into one release file with checksums |
+| `package.py` | Packs the built backend and Caddy into one release file with checksums |
 | `install.py` | Runs on the server: checks the release, backs up, installs, starts and checks the services |
-| `backup.py` | Saves the database, then the uploaded files, then a list of checksums |
-| `dns.py` | Shows, and with `--apply` adds, the two DNS records. It changes no other record |
+| `backup.py` | Saves the database, then the uploaded files in the old folder, then a list of checksums |
+| `dns.py` | Shows, and with `--apply` adds, the backend's DNS record. It changes no other record |
 
-**How it runs:** Caddy receives HTTPS and passes requests to the backend on port 8670
-and the catalog on port 8671. Both listen only on the server itself.
+**How it runs:** Caddy receives HTTPS and passes requests to the backend on port 8670,
+which listens only on the server itself.
 
 **Test:** `cd deploy && python3 -m unittest`. The tests touch no AWS or DNS.
 
-**Addresses:** in `install.py` (the names Caddy answers to), `dns.py` and the outputs
+**Addresses:** in `install.py` (the name Caddy answers to), `dns.py` and the outputs
 of `stack.json`.
 
-**Where data is kept:** the database and uploaded files on the server's disk, and
-backups in the stack's bucket. Secrets are in AWS Secrets Manager; the server's copy
+**Where data is kept:** the database on the server's disk, uploaded files in the
+bucket named with `--uploads-bucket`, and backups in the stack's bucket. The old folder
+`/var/lib/silicon-interfaces/uploads` stays as it is; nothing writes to it any more. Secrets are in AWS Secrets Manager; the server's copy
 is in `/etc/silicon-interfaces`, readable only by root.
 
 **Things that surprise people:**
@@ -32,12 +34,15 @@ is in `/etc/silicon-interfaces`, readable only by root.
 - A backup without its checksum list is incomplete. Do not restore from it.
 - The installer never goes back by itself. After a failed upgrade, read "Backups and
   recovery" before doing anything.
-- After adding a database migration, also raise the list that `install.py` checks.
+- The backup does not contain the uploads bucket. Protect it with its own versions or copies.
+- The stack's role may not use the uploads bucket by itself. [The server's README](../crates/server/README.md)
+  lists the permissions it needs.
 
 The rest of this file is the full procedure.
 
 This directory prepares a **dedicated** ARM64 Amazon Linux 2023 host for the
-registry and public catalog. It is not evidence that a release has been
+registry's backend. The pages are on Vercel; see
+[the catalog guide](../web/README.md). This is not evidence that a release has been
 installed. Accounts, Apps, Cells and Developer releases must be coordinated;
 the Cells migration-capable updater is a separate release gate.
 
@@ -65,22 +70,24 @@ the Cells migration-capable updater is a separate release gate.
    installations refuse to silently remove or replace a configured credential;
    `--allow-cells-link-token-change` is for a planned, coordinated rotation on
    both services. Optionally set `INTERFACES_UPLOAD_QUOTA_BYTES`; the default is 10 GiB.
+   Set `INTERFACES_SITE_TOKEN` (32–512 URL-safe characters, different from every
+   other value) to the same value as in the Vercel project of the pages, so the
+   backend counts their visitors separately.
    `INTERFACES_DEVELOPER_PROXY_IP` defaults to `3.138.98.112`, the currently
    verified Accounts/Developer Elastic IP; verify or override it before release
    and whenever Developer's egress IP changes.
    Generate and transfer values privately, never in command arguments, logs or
    checked-in files. Preserve the seal key and its secret version independently
    of registry backups; replacing it prevents recovery of encrypted receipts.
-3. The installer requires a quota between 512 MiB and one third of the host's
-   filesystem capacity. The initial 100 GiB retained volume leaves space for
+3. The installer requires a quota of at least 512 MiB. The initial 100 GiB retained volume leaves space for
    PostgreSQL, upload data, a full temporary backup, operating system and
-   headroom. Monitor both quota and actual free disk. All API replicas must
-   share the same persistent upload directory; this stack runs **one** replica.
+   headroom. Monitor both quota and actual free disk. This stack runs **one**
+   replica.
 4. Test changes, freeze the exact Interfaces source revision, and compile the
    ARM64 API with `--locked` and the migration files. The Accounts client comes
    from crates.io at the version in `Cargo.lock`; for `--accounts-revision`, pass
    the commit in that package's `.cargo_vcs_info.json`. Independently verify
-   upstream Node 24.21.0 and Caddy 2.11.7 archive checksums. Keep a record of the
+   the upstream Caddy 2.11.7 archive checksum. Keep a record of the
    source/build relationship:
    `package.py` checks the supplied input checksums and records revision IDs,
    but does not itself prove which source produced a binary.
@@ -90,7 +97,6 @@ the Cells migration-capable updater is a separate release gate.
 ```sh
 python3 deploy/package.py \
   --api /reviewed/interfaces-api --api-sha256 API_SHA256 \
-  --node /reviewed/node-v24.21.0-linux-arm64.tar.xz --node-sha256 NODE_SHA256 \
   --caddy /reviewed/caddy_2.11.7_linux_arm64.tar.gz --caddy-sha256 CADDY_SHA256 \
   --interfaces-revision FULL_GIT_COMMIT --accounts-revision FULL_GIT_COMMIT \
   --output .dev/production
@@ -102,20 +108,22 @@ the exact uploaded object and SHA-256 before copying it to the host. Reusing a
 release ID with different files is prohibited.
 
 `deploy/dns.py --public-ip STACK_ELASTIC_IP --client-ip ALLOWLISTED_PUBLIC_IP`
-reads and snapshots the live Namecheap zone without changes. Review both A-record
-additions (`interfaces` and `api.interfaces`) and preserve every unrelated record
-and the mail mode. Add `--apply` only after the host/IP and zone snapshot are
+reads and snapshots the live Namecheap zone without changes. Review the A-record
+addition (`backend.interfaces`) and preserve every unrelated record and the mail
+mode. The helper does not touch `interfaces`: point it at Vercel with the record
+that the Vercel project shows. Add `--apply` only after the host/IP and zone snapshot are
 confirmed; the helper rereads immediately before writing and verifies afterward.
 Namecheap replaces the entire zone and has no compare-and-swap: do not run
 concurrent DNS writers, and inspect the actual zone after any uncertain result.
 
-After the two names resolve to that IP, use SSM to retrieve the archive on the
+After the name resolves to that IP, use SSM to retrieve the archive on the
 host. Verify its independently retained SHA-256 **before** extracting its
 `install.py`. Execute that reviewed installer as root:
 
 ```sh
 python3 install.py --archive /private/release.tar.gz --sha256 ARCHIVE_SHA256 \
   --release-id RELEASE_ID --secret-arn RUNTIME_SECRET_ARN --bucket STACK_BUCKET \
+  --uploads-bucket UPLOADS_BUCKET \
   --initialize-empty
 ```
 
@@ -123,14 +131,14 @@ python3 install.py --archive /private/release.tar.gz --sha256 ARCHIVE_SHA256 \
 installer refuses to initialize a missing DB without it and refuses that flag
 when a DB already exists. On upgrade omit it. The installer validates the
 archive and secret structure, locks against simultaneous backups/installs,
-stops existing application writers before a pre-migration backup, starts the
-new API and catalog, requires successful migrations 1–8, takes an initial
-backup, then starts Caddy and the daily backup timer. The API, catalog and Caddy
-run as different unprivileged users. Caddy serves both public TLS names; app and
+stops existing application writers before a pre-migration backup, runs `migrate`
+and `move-data` of the new release, starts the new API, takes an initial
+backup, then starts Caddy and the daily backup timer. The API and Caddy
+run as different unprivileged users. Caddy serves the backend's name; app and
 database listeners remain private. It does not configure Accounts or the
 other services, create DNS records, publish packages, or verify a real-user
 sign-in. Check systemd readiness, public certificates, local and public health,
-catalog, authenticated Developer creation and signing in before calling the
+the pages on Vercel, authenticated Developer creation and signing in before calling the
 release live. Verify actual archive hashes and the running executable rather
 than relying on a health endpoint alone.
 
@@ -161,7 +169,7 @@ Fence admission and deliberately reattach or restore the old registry and upload
 data before starting the replacement; do not pass `--initialize-empty` in a
 recovery. Retain the previous volume until the restored system is verified.
 
-The new API applies schema migrations at startup. If an upgrade fails after a
+The installer runs the new API's `migrate` before it starts. If an upgrade fails after a
 migration, do not automatically start older code or restore only one of the DB,
 upload directory and seal key. Inspect the current release, schema, services
 and last complete backup; choose a reviewed forward fix or coordinated restore.
