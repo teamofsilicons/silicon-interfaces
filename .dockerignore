@@ -1,4 +1,4 @@
-# Only what the Dockerfile copies. Everything else stays out: .git, target, node_modules, local data.
+# Only what the two Dockerfiles copy. Everything else stays out: .git, target, node_modules, local data.
 *
 !Cargo.toml
 !Cargo.lock
@@ -6,6 +6,7 @@
 !crates
 !migrations
 !vendor
+!deploy/pods/test
 **/.env*
 **/target
 **/node_modules
