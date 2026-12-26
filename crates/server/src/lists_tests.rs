@@ -209,7 +209,7 @@ async fn people_are_the_same_as_before_with_one_query() {
             .unwrap();
     }
     for n in 0..200_usize {
-        let (from, to) = (n * n % 12, n * 7 % 12);
+        let (from, to) = (n % 12, (n * 7 + n / 12) % 12);
         let target = match n % 9 {
             0 => json!("org:alpha"),
             1 => Value::Null,

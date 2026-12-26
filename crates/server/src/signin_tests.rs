@@ -193,11 +193,6 @@ async fn keys_are_stored_but_access_is_asked_for_every_time() {
     // From now on, only the two questions about access.
     assert_eq!(status(&old).await, 200);
     assert_eq!(asked(), every_time);
-    // Whoever lost access has lost it with the next request.
-    now.lock().unwrap().signed_out = true;
-    assert_eq!(status(&old).await, 401);
-    asked();
-    now.lock().unwrap().signed_out = false;
 
     // Bad tokens ask nobody. A name that no key has asks once in five seconds.
     let forged = sign_as("first", &second, &session("silicon-interfaces"));
@@ -229,5 +224,9 @@ async fn keys_are_stored_but_access_is_asked_for_every_time() {
     assert!(app.keys.claims(&app.accounts, &new).await.is_err());
     now.lock().unwrap().down = false;
     assert_eq!(status(&new).await, 200);
+    // Whoever lost access has lost it with the next request. This comes last: the server drops its
+    // other question then, which can still arrive later.
+    now.lock().unwrap().signed_out = true;
+    assert_eq!(status(&new).await, 401);
     task.abort();
 }
