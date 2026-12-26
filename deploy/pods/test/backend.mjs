@@ -551,6 +551,11 @@ await part("move-data", async () => {
   check("the next run finishes it", [(await move()).code, await waiting(), await everything()], [0, 0, []]);
   const all = await stored();
   check("nothing is there twice, and nothing unfinished is left", [all.files.length, all.unfinished], [Number((await sql("SELECT count(*) FROM uploads"))[0][0]), []]);
+  const forgotten = await add("lost for ever.bin", random(10));
+  fs.rmSync(`${old}/${forgotten}`);
+  check("a file that is lost for ever: an error, until somebody accepts it by its ID", [(await move()).code !== 0, (await move(` --without ${forgotten}`)).code], [true, 0]);
+  check("... which works only for a file that is really missing", (await move(` --without ${rows[0].id}`)).code !== 0);
+  await sql(`DELETE FROM uploads WHERE id='${forgotten}'`);
   const after = await sql("SELECT id,filename,size,sha256,path FROM uploads ORDER BY id");
   check("the rows from before are unchanged", uploadsBefore.filter((r) => !after.some((a) => JSON.stringify(a) === JSON.stringify(r))), []);
   await sql(`UPDATE uploads SET object='uploads/nowhere' WHERE id='${rows[1].id}'`);
