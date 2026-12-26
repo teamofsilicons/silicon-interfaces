@@ -19,8 +19,6 @@ Signing in exchanges a short-lived token from `silicon-accounts` for an Interfac
 
 ## Run and test
 
-The Accounts client is built from `../silicon-accounts`, so that repository must sit next to this one.
-
 ```sh
 cargo run -p silicon-interfaces-cli -- list
 cargo test -p silicon-interfaces-cli

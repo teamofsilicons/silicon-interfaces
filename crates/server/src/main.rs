@@ -23,6 +23,8 @@ mod rate_limit;
 mod recovery;
 mod registry;
 #[cfg(test)]
+mod signin_tests;
+#[cfg(test)]
 mod tests;
 mod uploads;
 #[derive(Clone)]

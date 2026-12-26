@@ -34,8 +34,6 @@ There is no OpenAPI file. `silicon-interfaces request --help` lists every addres
 
 ## Run and test
 
-The Accounts client is built from `../silicon-accounts`, so that repository must sit next to this one.
-
 ```sh
 python3 scripts/dev.py database && python3 scripts/dev.py api   # the local stack, see docs/development.md
 cargo test -p silicon-interfaces-server
