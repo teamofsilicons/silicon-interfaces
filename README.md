@@ -45,4 +45,5 @@ interface's current revision. `silicon-interfaces request` calls any route direc
 Use [local development](docs/development.md) for the isolated acceptance stack
 and [service operation](docs/operations.md) for runtime configuration and recovery.
 
-GitHub runs the Rust, web and deploy tests on every pull request and on `main`: [`ci.yml`](.github/workflows/ci.yml).
+The Rust, web and deploy tests run on GitHub: [`ci.yml`](.github/workflows/ci.yml). For now they are started by hand
+(**Actions → Tests → Run workflow**); they will be switched on for the final test.

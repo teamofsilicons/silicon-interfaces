@@ -60,13 +60,18 @@ access. The service must return absolute asset URLs reachable by visitors.
 
 ## More about the pages
 
-The catalog cards, search field and button, platform badges and empty states
-render the same vendored Silicon UI React components used in Developer. Navigation anchors use
-the Button component's stylesheet while retaining native link semantics.
-Components render on the server without hydration: search and links work with
-native browser behavior, while Silicon UI's animated press and content-change
-transitions are not active on this static catalog. Component provenance and
-licenses are under `public/silicon-ui-licenses`.
+The catalog cards, search field and button, platform badges, empty states and the
+links that look like buttons are React components from the npm package
+`@teamofsilicons/silicon-ui`, bundled into `public/ui.cjs` and `public/ui.css`.
+They render on the server without hydration: search and links work with
+native browser behavior, while Silicon UI's animations are not active on this
+static catalog. The site sets its own colours and font for them at the top of
+`public/site.css`. Where the package comes from and the licenses of everything in
+the bundle are under `public/silicon-ui-licenses`.
+
+To update the package, run `npm install --save-exact @teamofsilicons/silicon-ui@VERSION`
+and `npm run build:ui`, bring `public/silicon-ui-licenses` up to date, look at the
+pages, and commit the built files too.
 
 Public listing URLs reject localhost names and literal private-network addresses by default
 in both the registry and catalog. For an isolated local stack only, set

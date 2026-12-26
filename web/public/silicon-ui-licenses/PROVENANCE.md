@@ -1,13 +1,14 @@
 # Silicon UI
 
-Source and documentation: https://ui.teamofsilicons.com/
-Registry: https://ui.teamofsilicons.com/r/{name}.json
-Upstream: https://github.com/teamofsilicons/silicon-ui
+- Package: `@teamofsilicons/silicon-ui`
+- Version: 0.10.0
+- Address: https://www.npmjs.com/package/@teamofsilicons/silicon-ui/v/0.10.0
+- Source: https://github.com/teamofsilicons/silicon-ui
+- Documentation: https://ui.teamofsilicons.com/
 
-These components were copied on 2026-11-04 from the Silicon Accounts Developer
-portal's vendored Silicon UI source at release `e31484ad2b79f0eabfa016c5ceea929bdd7c6cf1`.
-That project imported registry source on 2026-10-10 and records its component
-checksums and local adaptations in `developer/components/silicon-ui/registry-manifest.json`.
-The source here retains those adaptations, including its Button styling.
-Silicon UI is MIT licensed and derives from Arc by Elia Kuratli; the licenses
-are included here and dependency licenses are in `dependencies/`.
+`public/ui.cjs` and `public/ui.css` are built from this package, unchanged, with
+`npm run build:ui`. Silicon UI is MIT licensed (`LICENSE`) and derives from Arc by
+Elia Kuratli (`uiarc-LICENSE`). The licenses of the other packages in the bundle, and
+of esbuild, which makes it, are in `dependencies/`.
+`react-remove-scroll-bar` is in the bundle too, but ships no license file; its
+`package.json` says MIT, as `react-remove-scroll` by the same author.
