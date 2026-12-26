@@ -1,6 +1,6 @@
 name: Server tests
 
-# The tests of the server, on the kind of machine its pods run on. pod.yml tests the finished image.
+# All Rust tests, on the kind of machine the pods run on. pod.yml tests the finished image.
 on:
   push:
     branches: [next/pods]
@@ -39,5 +39,5 @@ jobs:
       - name: Formatting
         run: cargo fmt --check
       # The tests marked "ignored" are the ones that need the database and the stand-in for S3.
-      - name: Tests of the server, with a database and a stand-in for S3
-        run: deploy/pods/with-services.sh cargo test -p silicon-interfaces-server --locked -- --include-ignored
+      - name: Tests, with a database and a stand-in for S3
+        run: deploy/pods/with-services.sh cargo test --workspace --locked -- --include-ignored

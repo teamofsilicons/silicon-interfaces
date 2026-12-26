@@ -3,7 +3,7 @@ use super::*;
 use axum::{http::header::CONNECTION, middleware::Next};
 use std::{
     sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     signal::unix::{self as signal, SignalKind},
@@ -20,6 +20,8 @@ pub const FINISH: Duration = Duration::from_secs(25);
 pub struct Health {
     stopping: watch::Sender<bool>,
     current: AtomicBool,
+    /// What the database said last, and when.
+    last: tokio::sync::Mutex<Option<(Instant, &'static str)>>,
 }
 impl Health {
     /// Whether the database has everything this program needs. It never loses that again, so after
@@ -31,6 +33,24 @@ impl Health {
             self.current.store(true, Ordering::Relaxed);
         }
         self.current.load(Ordering::Relaxed)
+    }
+    /// How the database is. Anybody may ask, as often as they like, so it is asked at most once a
+    /// second. Everybody who asks meanwhile waits for the same answer.
+    pub async fn database(&self, db: &PgPool) -> &'static str {
+        let mut last = self.last.lock().await;
+        if let Some((when, status)) = *last
+            && when.elapsed() < Duration::from_secs(1)
+        {
+            return status;
+        }
+        let answer = tokio::time::timeout(Duration::from_secs(3), database_is_current(db)).await;
+        let status = match answer {
+            Ok(Ok(true)) => "ok",
+            Ok(Ok(false)) => "database_needs_migrate",
+            _ => "database_unavailable",
+        };
+        *last = Some((Instant::now(), status));
+        status
     }
     pub fn stop(&self) {
         self.stopping.send_replace(true);
@@ -67,17 +87,12 @@ pub fn routes() -> Router<App> {
         .route("/readyz", get(ready))
 }
 
-/// Asks only the database.
+/// Asks only the database. A server that stops says so at once.
 async fn ready(State(app): State<App>) -> Response {
-    let answer = tokio::time::timeout(Duration::from_secs(3), database_is_current(&app.db)).await;
-    let status = if app.health.stopping() {
-        "stopping"
-    } else {
-        match answer {
-            Ok(Ok(true)) => "ok",
-            Ok(Ok(false)) => "database_needs_migrate",
-            _ => "database_unavailable",
-        }
+    let status = tokio::select! {
+        biased;
+        () = app.health.stopped() => "stopping",
+        status = app.health.database(&app.db) => status,
     };
     let code = if status == "ok" { 200 } else { 503 };
     let code = StatusCode::from_u16(code).expect("a valid status");

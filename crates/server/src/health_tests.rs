@@ -37,6 +37,8 @@ async fn it_refuses_work_until_the_database_is_current() {
         migrate_database(&app.db)
     );
     one.and(two).and(three).unwrap();
+    // The last answer counts for a second.
+    tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(ask(&url, "/readyz").await, (200, json!({"status":"ok"})));
     assert_eq!(ask(&url, "/v1/interfaces").await.0, 200);
     // A newer program was here. The older one can still run beside it, and `migrate` accepts it.
@@ -44,6 +46,12 @@ async fn it_refuses_work_until_the_database_is_current() {
         .execute(&app.db).await.unwrap();
     assert_eq!(ask(&url, "/readyz").await.0, 200);
     migrate_database(&app.db).await.unwrap();
+
+    // Within a second the database is not asked again: here it could not even answer.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let nowhere = PgPool::connect_lazy("postgres://unused@127.0.0.1:1/unused").unwrap();
+    assert_eq!(app.health.database(&app.db).await, "ok");
+    assert_eq!(app.health.database(&nowhere).await, "ok");
 
     // When it stops, it says so, and asks its callers to connect again.
     let open = reqwest::get(format!("{url}/v1/interfaces")).await.unwrap();

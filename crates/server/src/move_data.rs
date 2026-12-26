@@ -81,7 +81,7 @@ pub async fn command(arguments: &[String]) -> anyhow::Result<()> {
             ("--without", Some(value)) => {
                 without.insert(
                     value
-                        .parse()
+                        .parse::<Uuid>()
                         .context("--without needs the ID of an upload")?,
                 );
             }

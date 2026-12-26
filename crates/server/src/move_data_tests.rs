@@ -1,6 +1,9 @@
 //! `move-data` with a made-up data folder.
 use super::*;
-use crate::{move_data::*, tests::*};
+use crate::{
+    move_data::{Report, run},
+    tests::*,
+};
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
