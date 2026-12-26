@@ -12,7 +12,7 @@ const kept = {}; // files that must be there until the end: path -> checksum
 await part("Starting", async () => {
   await makeBucket();
   const early = await host("start 1").then(() => sleep(3000)).then(() => probe(ONE));
-  check("before migrate, a copy is not ready", early !== 200);
+  check("before migrate, a copy is not ready", early, 503);
   check("a copy never changes the database's tables itself", await sql("SELECT count(*) FROM pg_tables WHERE schemaname='public'"), [["0"]]);
   await host("remove 1");
   check("migrate works on an empty database", (await host("server migrate")).code, 0);
@@ -67,8 +67,6 @@ await part("What copy 1 saves, copy 2 reads at once", async () => {
 await part("120 requests a minute for each visitor, counted over both copies", async () => {
   const path = "/v1/interfaces/availability/free-id";
   const count = async (requests) => {
-    // A new minute in the middle would give a visitor another 120.
-    if (new Date().getSeconds() > 35) await sleep((61 - new Date().getSeconds()) * 1000);
     const statuses = (await Promise.all(requests.map((r, i) => call("GET", path, { copy: i % 2, ...r })))).map((a) => a.status);
     return [200, 429].map((s) => statuses.filter((x) => x === s).length);
   };
