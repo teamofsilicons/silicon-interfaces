@@ -20,6 +20,7 @@ deployment's secret/configuration manager:
 | `INTERFACES_UPLOADS_BUCKET` | S3 bucket holding image and release bytes. Region and access come from the usual AWS settings. |
 | `INTERFACES_S3_URL` | Only for tests: another address that speaks the language of S3. |
 | `INTERFACES_DATABASE_CONNECTIONS` | Most database connections of one server, default 5. |
+| `INTERFACES_THREADS` | Threads that do the work, default 2 (range 1–64). |
 | `TRUSTED_PROXY_NETWORKS` | Networks of the proxies in front, separated by commas. Only they may name the visitor in `X-Forwarded-For`. Empty: nobody. |
 | `INTERFACES_BIND` | Listener, default `0.0.0.0:8080`. |
 | `INTERFACES_ALLOW_LOCAL_URLS` | Leave unset in production; only `true` enables local listing URLs in fixture stacks. |

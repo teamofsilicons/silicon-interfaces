@@ -14,7 +14,7 @@ The HTTP service that keeps the list of interfaces: who created them, how people
 4. `src/registry.rs` handles interfaces and `src/collaborators.rs` handles invitations. The rules for what is valid are in [`core`](../core/README.md).
 5. Every change goes through `mutate()` in `registry.rs`. It saves the intended change first, sends it to Accounts, and only then makes it current. After a crash or a lost answer, the same request with the same `Idempotency-Key` finishes the change instead of repeating it.
 6. `src/uploads.rs` reserves space, sends the file to S3 in parts of 8 MiB, asks again who may do this, and then saves the row in `uploads`. Nothing is written to disk. Every attempt writes its own object, and the row names the one that counts. A job removes the objects of unfinished attempts, every minute.
-7. `src/recovery.rs` tells Accounts, every five seconds if needed, that a new secret has been saved safely.
+7. `src/recovery.rs` tells Accounts that a new secret has been saved safely. Saving one wakes it. It tries again after five seconds, and looks once a minute for what a stopped server left behind.
 8. `src/health.rs` says whether the server can work, and stops it.
 
 ## Many servers at once

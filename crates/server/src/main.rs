@@ -60,6 +60,8 @@ struct App {
     /// The uploads this server receives at the moment, to free their slots when it stops.
     uploading: Arc<Mutex<HashSet<Uuid>>>,
     health: Arc<health::Health>,
+    /// Wakes `recovery` when a receipt waits for its acknowledgement.
+    receipt_saved: Arc<tokio::sync::Notify>,
 }
 struct Config {
     organizations_url: Option<String>,
@@ -342,8 +344,7 @@ async fn file_storage() -> anyhow::Result<files::Files> {
     Ok(files::Files::connect(bucket, setting("INTERFACES_S3_URL")).await)
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     tracing_subscriber::fmt()
         .json()
         .with_env_filter(
@@ -351,18 +352,33 @@ async fn main() {
         )
         .init();
     let arguments: Vec<String> = std::env::args().skip(1).collect();
-    let done = match arguments.first().map(String::as_str) {
-        None | Some("serve") => serve().await,
-        Some("migrate") => migrate().await,
-        Some("move-data") => move_data::command(&arguments[1..]).await,
-        Some(_) => Err(anyhow::anyhow!(
-            "Unknown command. Use serve, migrate or move-data"
-        )),
+    let command = async {
+        match arguments.first().map(String::as_str) {
+            None | Some("serve") => serve().await,
+            Some("migrate") => migrate().await,
+            Some("move-data") => move_data::command(&arguments[1..]).await,
+            Some(_) => Err(anyhow::anyhow!(
+                "Unknown command. Use serve, migrate or move-data"
+            )),
+        }
     };
-    if let Err(error) = done {
+    if let Err(error) = threads().and_then(|threads| threads.block_on(command)) {
         tracing::error!("{error:#}");
         std::process::exit(1);
     }
+}
+
+/// Not one thread for each processor: a pod sees all of its machine and may use only a small part.
+fn threads() -> anyhow::Result<tokio::runtime::Runtime> {
+    let threads = number("INTERFACES_THREADS", 2_usize)?;
+    anyhow::ensure!(
+        (1..=64).contains(&threads),
+        "INTERFACES_THREADS must be 1 to 64"
+    );
+    Ok(tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(threads)
+        .enable_all()
+        .build()?)
 }
 
 /// Applies the database changes that are missing. Two at once are safe: the second one waits. A
@@ -471,6 +487,7 @@ async fn serve() -> anyhow::Result<()> {
         files: file_storage().await?,
         uploading: Default::default(),
         health: Default::default(),
+        receipt_saved: Default::default(),
         config: Arc::new(config),
     };
     let developer_proxy_ip = setting("INTERFACES_DEVELOPER_PROXY_IP")

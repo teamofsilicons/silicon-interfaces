@@ -899,6 +899,7 @@ async fn complete_operation(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    app.receipt_saved.notify_one();
     Ok(app.config.current_links(response))
 }
 
@@ -1121,6 +1122,7 @@ async fn reconcile_pending_cell_link(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    app.receipt_saved.notify_one();
     Ok(())
 }
 

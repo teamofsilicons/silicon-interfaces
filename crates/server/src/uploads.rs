@@ -476,7 +476,8 @@ pub(crate) async fn reserve(app: &App, upload_id: Uuid, bytes: i64) -> Result<Uu
 
 /// The clean-up of every minute.
 pub async fn sweep_loop(app: App) {
-    while app.health.round(&app.db, Duration::from_secs(60)).await {
+    let minute = || tokio::time::sleep(Duration::from_secs(60));
+    while app.health.round(&app.db, minute()).await {
         if let Err(e) = sweep_expired(&app).await {
             tracing::warn!(code=%e.code,"Upload cleanup will retry");
         }

@@ -84,6 +84,10 @@ pub(crate) async fn setup(
             "/v1/internal/interfaces/sync/reconcile",
             post(reconcile_sync),
         )
+        .route(
+            "/v1/internal/interfaces/sync/ack",
+            post(async || Json(json!({"ok":true}))),
+        )
         .with_state(mock.clone());
     let task = tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
@@ -105,6 +109,7 @@ pub(crate) async fn app(db: PgPool, origin: &str) -> App {
         files: files::Files::connect(bucket, Some(s3)).await,
         uploading: Default::default(),
         health: Default::default(),
+        receipt_saved: Default::default(),
         db,
         accounts: AccountsClient::new(origin).unwrap(),
         keys: Default::default(),

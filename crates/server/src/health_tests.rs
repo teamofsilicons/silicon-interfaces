@@ -65,7 +65,7 @@ async fn it_refuses_work_until_the_database_is_current() {
         (last.status().as_u16(), &last.headers()["connection"]),
         (200, &"close".parse().unwrap())
     );
-    assert!(!app.health.round(&app.db, Duration::ZERO).await);
+    assert!(!app.health.round(&app.db, std::future::pending()).await);
     server.abort();
     let _ = server.await;
     cleanup(app, tokio::spawn(async {}), admin, name).await;
@@ -140,5 +140,47 @@ async fn several_servers_acknowledge_every_receipt_once() {
             .unwrap();
     assert_eq!(open, [bad, Uuid::from_u128(11)]);
     accounts.abort();
+    cleanup(app, task, admin, name).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; run with deploy/pods/with-services.sh and --ignored"]
+async fn a_saved_receipt_is_acknowledged_at_once() {
+    let (app, _, task, admin, name) = setup(0).await;
+    let timer = tokio::spawn(recovery::run(app.clone()));
+    let actor = actor_fixture();
+    let new = proposed(&actor);
+    registry::mutate(
+        &app,
+        &actor,
+        &headers(),
+        &new.interface_id,
+        "create",
+        &json!({"name":"fixture"}),
+        new.clone(),
+        true,
+        true,
+    )
+    .await
+    .unwrap();
+    // The timer alone would need five seconds.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let open: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM operations WHERE NOT accounts_acknowledged",
+            )
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+            if open == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("acknowledged");
+    app.health.stop();
+    timer.await.unwrap();
     cleanup(app, task, admin, name).await;
 }
