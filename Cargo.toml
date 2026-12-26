@@ -22,3 +22,8 @@ chrono = { version = "0.4", features = ["serde"] }
 debug = 0
 [profile.dev.package."*"]
 debug = 0
+# The program of the pods: small, and quick to load.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -1,0 +1,43 @@
+name: Server tests
+
+# The tests of the server, on the kind of machine its pods run on. pod.yml tests the finished image.
+on:
+  push:
+    branches: [next/pods]
+    paths:
+      - crates/**
+      - migrations/**
+      - vendor/**
+      - Cargo.*
+      - rust-toolchain.toml
+      - deploy/pods/with-services.sh
+      - .github/workflows/pod-server.yml
+
+permissions:
+  contents: read
+
+# A new push stops the older run.
+concurrency:
+  group: pod-server-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  server:
+    name: Server
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain in rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Also after a failed test, so that the next run is fast.
+          cache-on-failure: true
+      - name: Formatting
+        run: cargo fmt --check
+      # The tests marked "ignored" are the ones that need the database and the stand-in for S3.
+      - name: Tests of the server, with a database and a stand-in for S3
+        run: deploy/pods/with-services.sh cargo test -p silicon-interfaces-server --locked -- --include-ignored
