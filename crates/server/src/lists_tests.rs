@@ -7,27 +7,7 @@ use crate::{
     tests::*,
 };
 use silicon_publishing_policy::{Context, OrganizationContext, ResourceKind};
-use std::{
-    collections::BTreeSet,
-    sync::atomic::{AtomicUsize, Ordering},
-};
-use tracing_subscriber::prelude::*;
-
-/// Counts the database queries that this thread makes.
-#[derive(Clone, Default)]
-struct Queries(Arc<AtomicUsize>);
-impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Queries {
-    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
-        if event.metadata().target() == "sqlx::query" {
-            self.0.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-}
-impl Queries {
-    fn take(&self) -> usize {
-        self.0.swap(0, Ordering::Relaxed)
-    }
-}
+use std::collections::BTreeSet;
 
 async fn old_managed(app: &App, a: &Account, deleted: bool) -> Vec<Value> {
     let rows: Vec<Value> =
@@ -100,10 +80,7 @@ fn member(org: &str, admin: bool, permissions: Option<&[Permission]>) -> Organiz
 #[ignore = "requires isolated PostgreSQL; run with deploy/pods/with-services.sh and --ignored"]
 async fn my_interfaces_are_the_same_as_before_with_one_query() {
     let (app, _, task, admin, name) = setup(0).await;
-    let queries = Queries::default();
-    let _guard = tracing_subscriber::registry()
-        .with(queries.clone())
-        .set_default();
+    let (queries, _guard) = Queries::count();
     let (ada, ben, cleo) = (person("ada"), person("ben"), person("cleo"));
     // Every mix of creators, owner, co-authors, and deleted or not. The rest takes turns.
     let mut n = 0;
@@ -212,10 +189,7 @@ async fn my_interfaces_are_the_same_as_before_with_one_query() {
 #[ignore = "requires isolated PostgreSQL; run with deploy/pods/with-services.sh and --ignored"]
 async fn people_are_the_same_as_before_with_one_query() {
     let (app, _, task, admin, name) = setup(0).await;
-    let queries = Queries::default();
-    let _guard = tracing_subscriber::registry()
-        .with(queries.clone())
-        .set_default();
+    let (queries, _guard) = Queries::count();
     let people: Vec<Account> = (0..12)
         .map(|n| Account {
             pfp_url: Some(format!(
