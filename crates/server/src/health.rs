@@ -67,16 +67,18 @@ impl Health {
             .await;
     }
     /// Waits for the next round of timed work. False when the server stops: then no new work starts.
-    pub async fn round(&self, db: &PgPool, pause: Duration) -> bool {
-        loop {
+    pub async fn round(&self, db: &PgPool, next: impl Future<Output = ()>) -> bool {
+        tokio::select! {
+            () = self.stopped() => return false,
+            () = next => {}
+        }
+        while !self.database_is_current(db).await {
             tokio::select! {
                 () = self.stopped() => return false,
-                () = tokio::time::sleep(pause) => {}
-            }
-            if self.database_is_current(db).await {
-                return true;
+                () = tokio::time::sleep(Duration::from_secs(5)) => {}
             }
         }
+        true
     }
 }
 

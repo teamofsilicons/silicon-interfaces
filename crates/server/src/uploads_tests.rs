@@ -12,8 +12,8 @@ use std::time::Duration;
 
 const NEEDS: &str = "/v1/interfaces/recovery-fixture/uploads";
 
-struct Site {
-    app: App,
+pub(crate) struct Site {
+    pub app: App,
     url: String,
     token: String,
     tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -21,7 +21,7 @@ struct Site {
 }
 impl Site {
     /// A server with one interface whose creator is signed in.
-    async fn new() -> Self {
+    pub async fn new() -> Self {
         let (stand_in, _, task, admin, name) = setup(0).await;
         let key = signin::key();
         let (mut app, _, accounts) = signin::accounts(&key, stand_in.db.clone()).await;
@@ -34,17 +34,26 @@ impl Site {
             .execute(&app.db)
             .await
             .unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let routes = uploads::routes().with_state(app.clone());
-        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
-        Self {
+        let files = app.files.clone();
+        let mut site = Self {
             app,
-            url,
+            url: String::new(),
             token: signin::sign(&key, &signin::session("silicon-interfaces")),
-            tasks: vec![accounts, server],
+            tasks: vec![accounts],
             stand_in: Some((stand_in, task, admin, name)),
-        }
+        };
+        site.serve(files).await;
+        site
+    }
+    /// Starts a server that keeps its files there. From now on, this one is asked.
+    pub async fn serve(&mut self, files: files::Files) {
+        self.app.files = files;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        self.url = format!("http://{}", listener.local_addr().unwrap());
+        let routes = uploads::routes().with_state(self.app.clone());
+        self.tasks.push(tokio::spawn(async move {
+            axum::serve(listener, routes).await.unwrap()
+        }));
     }
     async fn send(
         &self,
@@ -69,17 +78,17 @@ impl Site {
             .await?;
         Ok((response.status().as_u16(), response.json().await?))
     }
-    async fn upload(&self, key: &str, body: Vec<u8>) -> (u16, Value) {
+    pub async fn upload(&self, key: &str, body: Vec<u8>) -> (u16, Value) {
         self.send(key, "file.zip", "application/zip", body)
             .await
             .unwrap()
     }
-    async fn get(&self, upload: &Value) -> reqwest::Response {
+    pub async fn get(&self, upload: &Value) -> reqwest::Response {
         let url = format!("{}{NEEDS}/{}", self.url, upload["id"].as_str().unwrap());
         let request = reqwest::Client::new().get(url).bearer_auth(&self.token);
         request.send().await.unwrap()
     }
-    async fn count(&self, sql: &'static str) -> i64 {
+    pub async fn count(&self, sql: &'static str) -> i64 {
         sqlx::query_scalar(sql)
             .fetch_one(&self.app.db)
             .await
@@ -90,7 +99,7 @@ impl Site {
             .await
     }
     /// The names of all objects, and the number of unfinished ones.
-    async fn stored(&self) -> (Vec<String>, usize) {
+    pub async fn stored(&self) -> (Vec<String>, usize) {
         let files = &self.app.files;
         let list = files.s3.list_objects_v2().bucket(&files.bucket);
         let list = list.send().await.unwrap();
@@ -105,7 +114,7 @@ impl Site {
         )
     }
     /// As if the time to clean up had come.
-    async fn sweep(&self) -> usize {
+    pub async fn sweep(&self) -> usize {
         sqlx::query(
             "UPDATE upload_reservations SET expires_at=now()-interval '1 second' WHERE NOT active",
         )
@@ -114,7 +123,7 @@ impl Site {
         .unwrap();
         sweep_expired(&self.app).await.unwrap()
     }
-    async fn end(mut self) {
+    pub async fn end(mut self) {
         for task in &self.tasks {
             task.abort();
         }
@@ -123,7 +132,7 @@ impl Site {
         cleanup(stand_in, task, admin, name).await;
     }
 }
-fn bytes(size: usize) -> Vec<u8> {
+pub(crate) fn bytes(size: usize) -> Vec<u8> {
     (0..size).map(|n| (n / 7) as u8 ^ (n >> 13) as u8).collect()
 }
 /// A body that is sent piece by piece, when the test says so.

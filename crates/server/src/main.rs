@@ -13,7 +13,7 @@ use axum::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use silicon_accounts_client::{AccountsClient, VerifyOptions, verify_access_token};
+use silicon_accounts_client::AccountsClient;
 use silicon_interfaces_client::endpoints;
 use silicon_interfaces_core::*;
 use silicon_publishing_policy::{Permission, ResourceKind, ResourcePolicy};
@@ -29,15 +29,20 @@ mod files;
 mod health;
 #[cfg(test)]
 mod health_tests;
+mod keys;
 mod links;
 #[cfg(test)]
 mod links_tests;
+#[cfg(test)]
+mod lists_tests;
 mod move_data;
 #[cfg(test)]
 mod move_data_tests;
 mod rate_limit;
 mod recovery;
 mod registry;
+#[cfg(test)]
+mod rights_tests;
 #[cfg(test)]
 mod signin_tests;
 #[cfg(test)]
@@ -49,6 +54,7 @@ mod uploads_tests;
 struct App {
     db: PgPool,
     accounts: AccountsClient,
+    keys: Arc<keys::Keys>,
     http: reqwest::Client,
     config: Arc<Config>,
     cipher: Arc<Aes256Gcm>,
@@ -56,6 +62,8 @@ struct App {
     /// The uploads this server receives at the moment, to free their slots when it stops.
     uploading: Arc<Mutex<HashSet<Uuid>>>,
     health: Arc<health::Health>,
+    /// Wakes `recovery` when a receipt waits for its acknowledgement.
+    receipt_saved: Arc<tokio::sync::Notify>,
 }
 struct Config {
     organizations_url: Option<String>,
@@ -164,29 +172,30 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 async fn actor(app: &App, headers: &HeaderMap) -> Result<Account> {
     let token = bearer(headers)
         .ok_or_else(|| Error::new(401, "unauthenticated", "Sign in to manage interfaces."))?;
-    let jwks = app.accounts.jwks().await.map_err(sdk_error)?;
-    let mut options = VerifyOptions::for_app("silicon-interfaces");
-    options.audiences.push("developer".into());
-    let claims = verify_access_token(&jwks, token, &options).map_err(|_| {
-        Error::new(
-            401,
-            "invalid_token",
-            "This interface management session is invalid or expired.",
-        )
-    })?;
-    if claims.aud != ["developer"] && claims.aud != ["silicon-interfaces"] {
+    let claims = app.keys.claims(&app.accounts, token).await?;
+    let audience = if claims.aud == ["developer"] {
+        "developer"
+    } else {
+        "silicon-interfaces"
+    };
+    if claims.aud != [audience] {
         return Err(Error::new(
             401,
             "token_wrong_audience",
             "Use a Developer or Interfaces session.",
         ));
     }
-    let info = app
-        .accounts
-        .as_app("silicon-interfaces", "")
-        .userinfo(token)
-        .await
-        .map_err(sdk_error)?;
+    // Both are asked on every request, so that lost access counts at once. They are asked at the
+    // same time, because neither needs the other's answer.
+    let accounts = app.accounts.as_app("silicon-interfaces", "");
+    let account = async { accounts.userinfo(token).await.map_err(sdk_error) };
+    let publishing = async {
+        let Some(base) = &app.config.organizations_url else {
+            return Ok(Err("Organizations is not configured.".into()));
+        };
+        Ok::<_, Error>(silicon_publishing_policy::fetch(base, audience, token, &claims.sub).await)
+    };
+    let (info, publishing) = tokio::try_join!(account, publishing)?;
     let a = info.account;
     if a.uuid != claims.sub {
         return Err(Error::new(
@@ -195,36 +204,14 @@ async fn actor(app: &App, headers: &HeaderMap) -> Result<Account> {
             "Account identity did not match the session.",
         ));
     }
-    let (publishing, publishing_error) = match &app.config.organizations_url {
-        Some(base) => match silicon_publishing_policy::fetch(
-            base,
-            if claims.aud == ["developer"] {
-                "developer"
-            } else {
-                "silicon-interfaces"
-            },
-            token,
-            &a.uuid,
-        )
-        .await
-        {
-            Ok(context) => (context, None),
-            Err(message) => (Default::default(), Some(message)),
-        },
-        None => (
-            Default::default(),
-            Some("Organizations is not configured.".into()),
-        ),
+    let (publishing, publishing_error) = match publishing {
+        Ok(context) => (context, None),
+        Err(message) => (Default::default(), Some(message)),
     };
     Ok(Account {
         publishing,
         publishing_error,
-        app_audience: if claims.aud == ["developer"] {
-            "developer"
-        } else {
-            "silicon-interfaces"
-        }
-        .into(),
+        app_audience: audience.into(),
         uuid: a.uuid,
         id: a.id,
         display_name: a.display_name,
@@ -359,8 +346,7 @@ async fn file_storage() -> anyhow::Result<files::Files> {
     Ok(files::Files::connect(bucket, setting("INTERFACES_S3_URL")).await)
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     tracing_subscriber::fmt()
         .json()
         .with_env_filter(
@@ -368,18 +354,33 @@ async fn main() {
         )
         .init();
     let arguments: Vec<String> = std::env::args().skip(1).collect();
-    let done = match arguments.first().map(String::as_str) {
-        None | Some("serve") => serve().await,
-        Some("migrate") => migrate().await,
-        Some("move-data") => move_data::command(&arguments[1..]).await,
-        Some(_) => Err(anyhow::anyhow!(
-            "Unknown command. Use serve, migrate or move-data"
-        )),
+    let command = async {
+        match arguments.first().map(String::as_str) {
+            None | Some("serve") => serve().await,
+            Some("migrate") => migrate().await,
+            Some("move-data") => move_data::command(&arguments[1..]).await,
+            Some(_) => Err(anyhow::anyhow!(
+                "Unknown command. Use serve, migrate or move-data"
+            )),
+        }
     };
-    if let Err(error) = done {
+    if let Err(error) = threads().and_then(|threads| threads.block_on(command)) {
         tracing::error!("{error:#}");
         std::process::exit(1);
     }
+}
+
+/// Not one thread for each processor: a pod sees all of its machine and may use only a small part.
+fn threads() -> anyhow::Result<tokio::runtime::Runtime> {
+    let threads = number("INTERFACES_THREADS", 2_usize)?;
+    anyhow::ensure!(
+        (1..=64).contains(&threads),
+        "INTERFACES_THREADS must be 1 to 64"
+    );
+    Ok(tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(threads)
+        .enable_all()
+        .build()?)
 }
 
 /// Applies the database changes that are missing. Two at once are safe: the second one waits. A
@@ -480,6 +481,7 @@ async fn serve() -> anyhow::Result<()> {
     let app = App {
         db,
         accounts: AccountsClient::new(&accounts_url)?,
+        keys: Default::default(),
         http: reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(20))
             .build()?,
@@ -487,6 +489,7 @@ async fn serve() -> anyhow::Result<()> {
         files: file_storage().await?,
         uploading: Default::default(),
         health: Default::default(),
+        receipt_saved: Default::default(),
         config: Arc::new(config),
     };
     let developer_proxy_ip = setting("INTERFACES_DEVELOPER_PROXY_IP")

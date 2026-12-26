@@ -1,5 +1,5 @@
 use super::*;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 #[derive(Clone)]
 pub(crate) struct Upstream {
     pub failure: Arc<AtomicU16>,
@@ -51,6 +51,30 @@ async fn reconcile_sync(
     };
     Json(json!({"status":status,"revision":body["revision"]})).into_response()
 }
+/// Counts the database queries that this thread makes: in a test, all of its tasks.
+#[derive(Clone, Default)]
+pub(crate) struct Queries(Arc<AtomicUsize>);
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Queries {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if event.metadata().target() == "sqlx::query" {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+impl Queries {
+    /// Counts until the guard is gone.
+    pub(crate) fn count() -> (Self, tracing::subscriber::DefaultGuard) {
+        use tracing_subscriber::prelude::*;
+        let queries = Self::default();
+        let subscriber = tracing_subscriber::registry().with(queries.clone());
+        (queries, subscriber.set_default())
+    }
+    /// The number since the last time.
+    pub(crate) fn take(&self) -> usize {
+        self.0.swap(0, Ordering::SeqCst)
+    }
+}
+
 /// A new, empty database, and the connection that can drop it again.
 pub(crate) async fn empty_database() -> (PgPool, PgPool, String) {
     let admin_url = std::env::var("INTERFACES_TEST_ADMIN_URL")
@@ -84,6 +108,10 @@ pub(crate) async fn setup(
             "/v1/internal/interfaces/sync/reconcile",
             post(reconcile_sync),
         )
+        .route(
+            "/v1/internal/interfaces/sync/ack",
+            post(async || Json(json!({"ok":true}))),
+        )
         .with_state(mock.clone());
     let task = tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
@@ -105,8 +133,10 @@ pub(crate) async fn app(db: PgPool, origin: &str) -> App {
         files: files::Files::connect(bucket, Some(s3)).await,
         uploading: Default::default(),
         health: Default::default(),
+        receipt_saved: Default::default(),
         db,
         accounts: AccountsClient::new(origin).unwrap(),
+        keys: Default::default(),
         http: reqwest::Client::new(),
         config: Arc::new(Config {
             organizations_url: None,

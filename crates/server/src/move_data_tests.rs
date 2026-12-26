@@ -10,14 +10,14 @@ use std::{
     time::SystemTime,
 };
 
-struct Old {
-    app: App,
+pub(crate) struct Old {
+    pub app: App,
     folder: PathBuf,
     files: BTreeMap<Uuid, Vec<u8>>,
     rest: Option<(tokio::task::JoinHandle<()>, PgPool, String)>,
 }
 impl Old {
-    async fn new() -> Self {
+    pub async fn new() -> Self {
         let (app, _, task, admin, name) = setup(0).await;
         let folder = std::env::temp_dir().join(format!("interfaces-old-{}", Uuid::new_v4()));
         std::fs::create_dir(&folder).unwrap();
@@ -58,7 +58,7 @@ impl Old {
             .bind(format!("/var/lib/old/uploads/{id}")).execute(&self.app.db).await.unwrap();
         self.files.insert(id, content);
     }
-    async fn run(&self, without: &[Uuid]) -> std::result::Result<Report, String> {
+    pub async fn run(&self, without: &[Uuid]) -> std::result::Result<Report, String> {
         let without: BTreeSet<Uuid> = without.iter().copied().collect();
         run(&self.app.db, &self.app.files, &self.folder, &without)
             .await
@@ -89,7 +89,7 @@ impl Old {
             .await
             .unwrap()
     }
-    async fn moved(&self) -> i64 {
+    pub async fn moved(&self) -> i64 {
         sqlx::query_scalar("SELECT count(object) FROM uploads")
             .fetch_one(&self.app.db)
             .await
@@ -100,7 +100,7 @@ impl Old {
         let list = files.s3.list_objects_v2().bucket(&files.bucket);
         list.send().await.unwrap().contents().len()
     }
-    async fn assert_all_there(&self) {
+    pub async fn assert_all_there(&self) {
         use futures_util::TryStreamExt;
         for (id, content) in &self.files {
             let object: String = sqlx::query_scalar("SELECT object FROM uploads WHERE id=$1")
@@ -114,7 +114,7 @@ impl Old {
             assert!(file.concat() == *content, "{id}");
         }
     }
-    async fn end(mut self) {
+    pub async fn end(mut self) {
         std::fs::remove_dir_all(&self.folder).unwrap();
         let (task, admin, name) = self.rest.take().unwrap();
         cleanup(self.app, task, admin, name).await;

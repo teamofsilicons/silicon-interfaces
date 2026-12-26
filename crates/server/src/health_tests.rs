@@ -65,7 +65,7 @@ async fn it_refuses_work_until_the_database_is_current() {
         (last.status().as_u16(), &last.headers()["connection"]),
         (200, &"close".parse().unwrap())
     );
-    assert!(!app.health.round(&app.db, Duration::ZERO).await);
+    assert!(!app.health.round(&app.db, std::future::pending()).await);
     server.abort();
     let _ = server.await;
     cleanup(app, tokio::spawn(async {}), admin, name).await;
@@ -140,5 +140,87 @@ async fn several_servers_acknowledge_every_receipt_once() {
             .unwrap();
     assert_eq!(open, [bad, Uuid::from_u128(11)]);
     accounts.abort();
+    cleanup(app, task, admin, name).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; run with deploy/pods/with-services.sh and --ignored"]
+async fn a_saved_receipt_is_acknowledged_at_once() {
+    let (app, _, task, admin, name) = setup(0).await;
+    let timer = tokio::spawn(recovery::run(app.clone()));
+    let actor = actor_fixture();
+    let new = proposed(&actor);
+    registry::mutate(
+        &app,
+        &actor,
+        &headers(),
+        &new.interface_id,
+        "create",
+        &json!({"name":"fixture"}),
+        new.clone(),
+        true,
+        true,
+    )
+    .await
+    .unwrap();
+    // The timer alone would need five seconds.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let open: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM operations WHERE NOT accounts_acknowledged",
+            )
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+            if open == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("acknowledged");
+    app.health.stop();
+    timer.await.unwrap();
+    cleanup(app, task, admin, name).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; run with deploy/pods/with-services.sh and --ignored"]
+async fn an_idle_server_asks_the_database_rarely() {
+    let (app, _, task, admin, name) = setup(0).await;
+    let (queries, _guard) = Queries::count();
+    // Time passes in steps of five seconds. In between, everything that is due gets done.
+    let minutes = async |minutes: usize| {
+        for _ in 0..12 * minutes {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(5)).await;
+            tokio::time::resume();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    };
+    let clean_up = tokio::spawn(uploads::sweep_loop(app.clone()));
+    let timer = tokio::spawn(recovery::run(app.clone()));
+    minutes(1).await;
+    queries.take();
+    minutes(5).await;
+    let now = queries.take() as f64 / 5.0;
+    timer.abort();
+    // The timer as it was before.
+    let timer = tokio::spawn({
+        let app = app.clone();
+        async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                acknowledge(&app).await.unwrap();
+            }
+        }
+    });
+    minutes(5).await;
+    let before = queries.take() as f64 / 5.0;
+    println!("an idle server makes {before} queries a minute before, {now} now");
+    assert!(now <= 8.0 && before > now, "{before} before, {now} now");
+    timer.abort();
+    clean_up.abort();
     cleanup(app, task, admin, name).await;
 }
