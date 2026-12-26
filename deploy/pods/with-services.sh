@@ -10,7 +10,7 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
 
 docker run -d --name "$name-postgres" -e POSTGRES_HOST_AUTH_METHOD=trust -p 127.0.0.1::5432 \
-  postgres:17-alpine -c fsync=off -c max_connections=300 >/dev/null
+  postgres:18-alpine -c fsync=off -c max_connections=300 >/dev/null
 docker run -d --name "$name-s3" -p 127.0.0.1::9090 adobe/s3mock:4.7.0 >/dev/null
 port() { docker port "$1" "$2" | head -n1 | sed 's/.*://'; }
 ready() {
