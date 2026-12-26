@@ -40,4 +40,34 @@ jobs:
         run: cargo fmt --check
       # The tests marked "ignored" are the ones that need the database and the stand-in for S3.
       - name: Tests, with a database and a stand-in for S3
-        run: deploy/pods/with-services.sh cargo test --workspace --locked -- --include-ignored --show-output
+        shell: bash # stops when any part of a pipe fails
+        run: >-
+          deploy/pods/with-services.sh cargo test --workspace --locked --no-fail-fast --
+          --include-ignored --show-output 2>&1 | tee "$RUNNER_TEMP/tests.txt"
+      # The result of a run is easier to get than its log, so it says what is wrong.
+      - name: Say what failed
+        if: failure()
+        shell: python
+        run: |
+          import os, re
+          with open(os.environ["RUNNER_TEMP"] + "/tests.txt", encoding="utf8") as file:
+              log = re.sub(r"\x1b\[[0-9;]*m", "", file.read())
+          # An error of the compiler ends with an empty line. Lines with only a bar say nothing.
+          found = [
+              re.sub(r"\n +\|(?=\n|$)", "", error)
+              for error in re.findall(r"^error.*?(?=\n\n|\Z)", log, re.M | re.S)
+              if not re.match(r"error: (could not compile|test failed|aborting|\d+ target)", error)
+          ]
+          for test in re.findall(r"^test (\S+).* \.\.\. FAILED$", log, re.M):
+              said = re.search(rf"^---- {re.escape(test)} stdout ----$(.*?)(?=^---- |^failures:|\Z)", log, re.M | re.S)
+              said = said[1] if said else ""
+              found.append(f"{test}: {said[max(said.find('panicked at'), 0):].strip()[:700]}")
+          # Four marks at most, as full as they may be.
+          marks = [""]
+          for text in found or [log[-1400:]]:
+              text = text[:1400]
+              if marks[-1] and len(marks[-1]) + len(text) > 1400:
+                  marks.append("")
+              marks[-1] += text + "\n"
+          for mark in marks[:4]:
+              print("::error::" + mark.strip().replace("%", "%25").replace("\r", "").replace("\n", "%0A"))
