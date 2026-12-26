@@ -525,7 +525,7 @@ async fn serve() -> anyhow::Result<()> {
         tokio::time::sleep(health::FINISH).await;
     };
     tokio::select! {
-        served = server.with_graceful_shutdown(stop) => served?,
+        served = server.with_graceful_shutdown(stop).into_future() => served?,
         () = too_late => tracing::warn!("Requests that still ran were cut off"),
     }
     uploads::free_all(&app).await;

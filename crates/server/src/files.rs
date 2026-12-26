@@ -195,7 +195,7 @@ impl Files {
             Ok(got) => {
                 let bytes = stream::try_unfold(got.body, |mut body| async {
                     let bytes = body.try_next().await.map_err(std::io::Error::other)?;
-                    Ok(bytes.map(|bytes| (bytes, body)))
+                    Ok::<_, std::io::Error>(bytes.map(|bytes| (bytes, body)))
                 });
                 Ok(Some((got.content_length.unwrap_or(-1), Box::pin(bytes))))
             }

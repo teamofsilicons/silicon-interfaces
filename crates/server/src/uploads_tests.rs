@@ -1,6 +1,10 @@
 //! Uploads and downloads through the real routes, with a stand-in for S3.
 use super::*;
-use crate::{signin_tests as signin, tests::*, uploads::*};
+use crate::{
+    signin_tests as signin,
+    tests::*,
+    uploads::{before_deadline, object, received, reserve, sweep_expired},
+};
 use axum::body::Body;
 use bytes::Bytes;
 use futures_util::stream;
