@@ -2,10 +2,11 @@ name: Pod
 
 # Builds the image that the pods run, once, and tests exactly this image. It is not uploaded anywhere.
 # The tests of the server's own code are in pod-server.yml.
+# A branch is tested through its pull request, so that one push starts one run.
 on:
   push:
-    branches: [next/pods]
-    paths:
+    branches: [main]
+    paths: &backend
       - crates/**
       - migrations/**
       - vendor/**
@@ -15,6 +16,9 @@ on:
       - .dockerignore
       - deploy/pods/**
       - .github/workflows/pod.yml
+      - "!**/*.md"
+  pull_request:
+    paths: *backend
 
 permissions:
   contents: read

@@ -1,10 +1,13 @@
 # The server of Silicon Interfaces, and nothing else. deploy/pods/README.md says how to try it.
-FROM rust:1.98.0-bookworm AS build
+# Both stages must have the same Debian: a program built on 13 does not start on 12.
+# Rust 1.101.0 has no image of its own yet, so the newest one installs it.
+FROM rust:1.100.0-trixie AS build
 # rust-toolchain.toml also asks for rustfmt and clippy. This skips downloading them.
-ENV RUSTUP_TOOLCHAIN=1.98.0
+ENV RUSTUP_TOOLCHAIN=1.101.0
 WORKDIR /src
 COPY rust-toolchain.toml ./
 RUN grep -q "\"$RUSTUP_TOOLCHAIN\"" rust-toolchain.toml || { echo "Give the Dockerfile the Rust version of rust-toolchain.toml"; exit 1; }
+RUN rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
 
 # First only the dependencies, with empty programs, so that a change in our code does not build them again.
 COPY Cargo.toml Cargo.lock ./
@@ -25,7 +28,7 @@ RUN find crates -name '*.rs' -exec touch {} + \
  && cargo build --release --locked -p silicon-interfaces-server --bin interfaces-api \
  && install -D target/release/interfaces-api /out/server
 
-FROM gcr.io/distroless/cc-debian12:nonroot
+FROM gcr.io/distroless/cc-debian13:nonroot
 COPY --from=build /out/server /server
 EXPOSE 8080
 ENTRYPOINT ["/server"]
