@@ -49,8 +49,6 @@ mod uploads_tests;
 struct App {
     db: PgPool,
     accounts: AccountsClient,
-    /// Who signs session tokens, as Accounts itself says. A name, not an address to call.
-    issuer: Arc<tokio::sync::OnceCell<String>>,
     http: reqwest::Client,
     config: Arc<Config>,
     cipher: Arc<Aes256Gcm>,
@@ -167,14 +165,7 @@ async fn actor(app: &App, headers: &HeaderMap) -> Result<Account> {
     let token = bearer(headers)
         .ok_or_else(|| Error::new(401, "unauthenticated", "Sign in to manage interfaces."))?;
     let jwks = app.accounts.jwks().await.map_err(sdk_error)?;
-    let issuer = app
-        .issuer
-        .get_or_try_init(async || {
-            let discovery = app.accounts.oidc_discovery().await.map_err(sdk_error)?;
-            Ok::<_, Error>(discovery.issuer)
-        })
-        .await?;
-    let mut options = VerifyOptions::for_app("silicon-interfaces").with_issuer(issuer);
+    let mut options = VerifyOptions::for_app("silicon-interfaces");
     options.audiences.push("developer".into());
     let claims = verify_access_token(&jwks, token, &options).map_err(|_| {
         Error::new(
@@ -489,7 +480,6 @@ async fn serve() -> anyhow::Result<()> {
     let app = App {
         db,
         accounts: AccountsClient::new(&accounts_url)?,
-        issuer: Default::default(),
         http: reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(20))
             .build()?,
