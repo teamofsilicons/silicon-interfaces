@@ -48,14 +48,10 @@ fn person(uuid: &str, [_, photos]: [&str; 2]) -> Value {
     json!({"uuid":uuid,"id":"c:erin","display_name":"Erin 🤖","pfp_url":format!("{photos}erin.png")})
 }
 
-#[test]
-fn only_links_that_start_with_an_old_address_change() {
-    // Building the state needs a runtime only because the database pool does.
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let mut app = runtime.block_on(async {
-        let db = PgPool::connect_lazy("postgres://unused@127.0.0.1:1/unused").unwrap();
-        app(db, "https://backend.accounts.example.com/")
-    });
+#[tokio::test]
+async fn only_links_that_start_with_an_old_address_change() {
+    let db = PgPool::connect_lazy("postgres://unused@127.0.0.1:1/unused").unwrap();
+    let mut app = app(db, "https://backend.accounts.example.com/").await;
     Arc::get_mut(&mut app.config).unwrap().public_url = "https://files.example.com/".into();
     let new = [
         "https://files.example.com/v1/",
@@ -158,11 +154,13 @@ async fn saved_rows_with_old_links_are_shown_with_new_ones_and_never_rewritten()
     sqlx::query("INSERT INTO operation_resumes(actor_uuid,key,target_id,operation_id) VALUES($1,'resumed','listed',$2)")
         .bind(me).bind(op).execute(&app.db).await.unwrap();
     // The logo, a release file, and a file that no published listing uses.
-    let file = std::env::temp_dir().join(format!("interfaces-listed-{}", Uuid::new_v4()));
-    tokio::fs::write(&file, b"file").await.unwrap();
+    app.files = stand_in.files.clone();
     for n in [1, 2, 9] {
-        sqlx::query("INSERT INTO uploads(id,interface_id,filename,content_type,category,size,sha256,path) VALUES($1,'listed','file','image/png','image',4,'hash',$2)")
-            .bind(Uuid::from_u128(n)).bind(file.to_string_lossy().as_ref()).execute(&app.db).await.unwrap();
+        let object = format!("uploads/{n}");
+        let file = futures_util::stream::iter([Ok("file".into())]);
+        app.files.store(&object, file, 4).await.unwrap();
+        sqlx::query("INSERT INTO uploads(id,interface_id,filename,content_type,category,size,sha256,path,object) VALUES($1,'listed','file','image/png','image',4,'hash','',$2)")
+            .bind(Uuid::from_u128(n)).bind(object).execute(&app.db).await.unwrap();
     }
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -260,7 +258,6 @@ async fn saved_rows_with_old_links_are_shown_with_new_ones_and_never_rewritten()
     server.abort();
     let _ = server.await;
     accounts.abort();
-    tokio::fs::remove_file(&file).await.unwrap();
     app.db.close().await;
     cleanup(stand_in, task, admin, name).await;
 }

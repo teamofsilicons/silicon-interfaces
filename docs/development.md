@@ -7,6 +7,9 @@ python3 scripts/dev.py database
 # Build Apps first if its current executable is missing:
 # (cd ../silicon-apps && cargo build -p silicon-apps-server)
 python3 scripts/dev.py accounts
+# A stand-in for S3, which holds uploaded files until it stops:
+docker run --rm -d -p 127.0.0.1:9090:9090 \
+  -e COM_ADOBE_TESTING_S3MOCK_STORE_INITIAL_BUCKETS=interfaces-dev adobe/s3mock:4.7.0
 python3 scripts/dev.py api
 python3 scripts/dev.py site
 python3 scripts/acceptance-api.py

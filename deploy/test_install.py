@@ -10,6 +10,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 
 import install
 
@@ -91,6 +92,15 @@ class InstallerTest(unittest.TestCase):
             with self.subTest(other=other), self.assertRaises(ValueError):
                 install.configure_cells_link({}, {"INTERFACES_CELLS_LINK_TOKEN": "x" * 40,
                                                    other: "x" * 40}, {})
+
+    def test_commands_run_as_the_service_and_not_as_root(self):
+        with mock.patch.object(install, "run") as run:
+            install.as_service(Path("/release/bin/interfaces-api"), "move-data", "--from", "/old folder")
+        command = run.call_args.args
+        self.assertEqual(command[0], "systemd-run")
+        self.assertIn("--wait", command)
+        self.assertIn("--property=User=interfaces-api", command)
+        self.assertEqual(command[-4:], ("/release/bin/interfaces-api", "move-data", "--from", "/old folder"))
 
     def test_caddy_answers_only_the_backend_name(self):
         config = install.caddyfile()
