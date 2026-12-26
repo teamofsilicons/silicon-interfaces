@@ -3006,6 +3006,7 @@ dependencies = [
  "aes-gcm",
  "anyhow",
  "aws-config",
+ "aws-credential-types",
  "aws-sdk-s3",
  "axum",
  "base64 0.22.1",

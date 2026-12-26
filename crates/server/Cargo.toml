@@ -37,4 +37,6 @@ bytes = "1"
 aws-config = { version = "1.12", default-features = false, features = ["default-https-client", "rt-tokio"] }
 aws-sdk-s3 = { version = "1.152", default-features = false, features = ["default-https-client", "http-1x", "rt-tokio"] }
 [dev-dependencies]
+aws-credential-types = "1"
 ring = "0.17"
+tokio = { workspace = true, features = ["test-util"] }

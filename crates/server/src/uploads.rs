@@ -248,9 +248,17 @@ async fn process_upload(
     .fetch_optional(&mut *tx)
     .await?;
     if reserved.is_none() {
-        // The clean-up is over, or will not see what was written after it.
-        tx.rollback().await?;
-        app.files.remove(&object).await?;
+        // The clean-up may have been here before the last bytes. Make it come once more.
+        sqlx::query(
+            "INSERT INTO upload_reservations(id,upload_id,active,reserved_bytes,expires_at) VALUES($1,$2,false,$3,now()+interval '5 minutes')
+             ON CONFLICT(id) DO UPDATE SET active=false,cleaning_until=NULL,expires_at=EXCLUDED.expires_at",
+        )
+        .bind(slot.id)
+        .bind(slot.upload_id)
+        .bind(size)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
         return Err(too_slow());
     }
     // Recheck ownership under the interface lock after a potentially long upload.
@@ -526,7 +534,8 @@ async fn clean(app: &App, id: Uuid, upload_id: Uuid) -> Result<()> {
     if !is_file {
         app.files.remove(&object).await?;
     }
-    sqlx::query("DELETE FROM upload_reservations WHERE id=$1")
+    // Unless the upload asked for another clean-up meanwhile.
+    sqlx::query("DELETE FROM upload_reservations WHERE id=$1 AND cleaning_until IS NOT NULL")
         .bind(id)
         .execute(&app.db)
         .await?;

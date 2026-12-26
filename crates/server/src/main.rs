@@ -42,6 +42,8 @@ mod rate_limit;
 mod recovery;
 mod registry;
 #[cfg(test)]
+mod rights_tests;
+#[cfg(test)]
 mod signin_tests;
 #[cfg(test)]
 mod tests;
