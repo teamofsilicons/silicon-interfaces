@@ -348,6 +348,8 @@ def main():
             "ACCOUNTS_INTERNAL_TOKEN": token,
             "SILICON_INTERFACES_BACKEND_URL": "https://" + HOST,
             "INTERFACES_UPLOADS_BUCKET": args.uploads_bucket, "AWS_REGION": args.region, "INTERFACES_BIND": "127.0.0.1:8670",
+            # Caddy on this host is the only proxy.
+            "TRUSTED_PROXY_NETWORKS": "127.0.0.1/32,::1/128",
             "INTERFACES_UPLOAD_QUOTA_BYTES": str(quota),
             "INTERFACES_UPLOAD_CONCURRENCY": "4", "INTERFACES_UPLOAD_TIMEOUT_SECONDS": "900",
             "INTERFACES_DEVELOPER_PROXY_IP": developer_ip,
@@ -387,7 +389,7 @@ def main():
         # Copies what is not in the bucket yet, and compares everything. It only reads the folder.
         as_service(release / "bin/interfaces-api", "move-data", "--from", str(data))
         run("systemctl", "restart", "interfaces-api")
-        wait_health("http://127.0.0.1:8670/health/ready")
+        wait_health("http://127.0.0.1:8670/readyz")
         migrations = run("runuser", "-u", "postgres", "--", "psql", "-d", "silicon_interfaces", "-Atqc", "SELECT string_agg(version::text, ',' ORDER BY version) FROM _sqlx_migrations WHERE success", text=True, capture_output=True, env=postgres_env()).stdout.strip()
         subprocess.run(["python3", str(release / "backup.py"), "--bucket", args.bucket, "--region", args.region, "--lock-fd", str(lock_fd)], check=True, pass_fds=(lock_fd,))
         run("systemctl", "enable", "interfaces-caddy", "interfaces-backup.timer")

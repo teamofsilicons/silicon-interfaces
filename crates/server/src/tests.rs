@@ -51,9 +51,8 @@ async fn reconcile_sync(
     };
     Json(json!({"status":status,"revision":body["revision"]})).into_response()
 }
-pub(crate) async fn setup(
-    failure: u16,
-) -> (App, Upstream, tokio::task::JoinHandle<()>, PgPool, String) {
+/// A new, empty database, and the connection that can drop it again.
+pub(crate) async fn empty_database() -> (PgPool, PgPool, String) {
     let admin_url = std::env::var("INTERFACES_TEST_ADMIN_URL")
         .expect("set INTERFACES_TEST_ADMIN_URL to isolated local PostgreSQL");
     let admin = PgPool::connect(&admin_url).await.unwrap();
@@ -65,7 +64,13 @@ pub(crate) async fn setup(
     let mut url = url::Url::parse(&admin_url).unwrap();
     url.set_path(&name);
     let db = PgPool::connect(url.as_str()).await.unwrap();
-    sqlx::migrate!("../../migrations").run(&db).await.unwrap();
+    (db, admin, name)
+}
+pub(crate) async fn setup(
+    failure: u16,
+) -> (App, Upstream, tokio::task::JoinHandle<()>, PgPool, String) {
+    let (db, admin, name) = empty_database().await;
+    migrate_database(&db).await.unwrap();
     let mock = Upstream {
         failure: Arc::new(AtomicU16::new(failure)),
         receipts: Default::default(),
@@ -99,6 +104,7 @@ pub(crate) async fn app(db: PgPool, origin: &str) -> App {
     App {
         files: files::Files::connect(bucket, Some(s3)).await,
         uploading: Default::default(),
+        health: Default::default(),
         db,
         accounts: AccountsClient::new(origin).unwrap(),
         issuer: Default::default(),

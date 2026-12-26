@@ -4,8 +4,9 @@ use aes_gcm::{
 };
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Path, Query, State},
+    extract::{DefaultBodyLimit, MatchedPath, Path, Query, Request, State},
     http::{HeaderMap, StatusCode},
+    middleware::from_fn_with_state,
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -21,9 +22,13 @@ use std::{
     collections::{BTreeMap, HashSet},
     sync::{Arc, Mutex},
 };
+use tower_http::trace::{DefaultOnResponse, TraceLayer};
 use uuid::Uuid;
 mod collaborators;
 mod files;
+mod health;
+#[cfg(test)]
+mod health_tests;
 mod links;
 #[cfg(test)]
 mod links_tests;
@@ -52,6 +57,7 @@ struct App {
     files: files::Files,
     /// The uploads this server receives at the moment, to free their slots when it stops.
     uploading: Arc<Mutex<HashSet<Uuid>>>,
+    health: Arc<health::Health>,
 }
 struct Config {
     organizations_url: Option<String>,
@@ -434,7 +440,7 @@ async fn serve() -> anyhow::Result<()> {
         endpoints::INTERFACES.env
     );
     let public_url = endpoints::INTERFACES
-        .address(None, Some("http://localhost:8670"))
+        .address(None, Some("http://localhost:8080"))
         .map_err(anyhow::Error::msg)?;
     let upload_quota_bytes = number("INTERFACES_UPLOAD_QUOTA_BYTES", 10_i64 * 1024 * 1024 * 1024)?;
     let upload_concurrency = number("INTERFACES_UPLOAD_CONCURRENCY", 4_i64)?;
@@ -465,11 +471,21 @@ async fn serve() -> anyhow::Result<()> {
         upload_concurrency,
         upload_timeout: std::time::Duration::from_secs(upload_timeout_secs),
     };
-    let db = database(
-        sqlx::postgres::PgPoolOptions::new()
-            .max_connections(connections)
-            .acquire_timeout(std::time::Duration::from_secs(10)),
-    )?;
+    let options = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(connections)
+        .acquire_timeout(std::time::Duration::from_secs(10))
+        // Whatever happens to this server, the database soon gives its locks to the others.
+        .after_connect(|connection, _| {
+            Box::pin(async move {
+                sqlx::raw_sql(
+                    "SET statement_timeout='30s'; SET idle_in_transaction_session_timeout='30s'",
+                )
+                .execute(connection)
+                .await?;
+                Ok(())
+            })
+        });
+    let db = database(options)?;
     let app = App {
         db,
         accounts: AccountsClient::new(&accounts_url)?,
@@ -480,40 +496,75 @@ async fn serve() -> anyhow::Result<()> {
         cipher: Arc::new(Aes256Gcm::new(&Sha256::digest(secret).into())),
         files: file_storage().await?,
         uploading: Default::default(),
+        health: Default::default(),
         config: Arc::new(config),
     };
-    tokio::spawn(recovery::run(app.clone()));
-    tokio::spawn(uploads::sweep_loop(app.clone()));
     let developer_proxy_ip = setting("INTERFACES_DEVELOPER_PROXY_IP")
         .map(|value| value.parse::<std::net::IpAddr>())
         .transpose()?;
     let site_token = setting("INTERFACES_SITE_TOKEN").filter(|s| s.len() >= 32);
-    let limiter = rate_limit::Limiter::new(developer_proxy_ip, site_token);
-    let routes = Router::new()
-        .route("/health/ready", get(health))
-        .merge(registry::routes())
+    let trusted_proxies =
+        rate_limit::networks(&setting("TRUSTED_PROXY_NETWORKS").unwrap_or_default())?;
+    let limiter = rate_limit::Limiter::new(
+        app.db.clone(),
+        trusted_proxies,
+        developer_proxy_ip,
+        site_token,
+    );
+    let signal = health::signal()?;
+    tokio::spawn(recovery::run(app.clone()));
+    tokio::spawn(uploads::sweep_loop(app.clone()));
+    let bind = setting("INTERFACES_BIND").unwrap_or_else(|| "0.0.0.0:8080".into());
+    let listener = tokio::net::TcpListener::bind(&bind).await?;
+    tracing::info!(%bind,"Interfaces listens");
+    let server = axum::serve(
+        listener,
+        routes(app.clone(), limiter).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    );
+    let stop = {
+        let health = app.health.clone();
+        async move {
+            signal.await;
+            tracing::info!("Stopping");
+            health.stop();
+            tokio::time::sleep(health::LEAVE).await;
+        }
+    };
+    let too_late = async {
+        app.health.stopped().await;
+        tokio::time::sleep(health::FINISH).await;
+    };
+    tokio::select! {
+        served = server.with_graceful_shutdown(stop) => served?,
+        () = too_late => tracing::warn!("Requests that still ran were cut off"),
+    }
+    uploads::free_all(&app).await;
+    tracing::info!("Stopped");
+    Ok(())
+}
+
+fn routes(app: App, limiter: Arc<rate_limit::Limiter>) -> Router {
+    registry::routes()
         .merge(collaborators::routes())
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .merge(uploads::routes())
-        .layer(axum::middleware::from_fn_with_state(
-            limiter,
-            rate_limit::enforce,
-        ))
-        .layer(tower_http::trace::TraceLayer::new_for_http())
-        .with_state(app.clone());
-    let bind = setting("INTERFACES_BIND").unwrap_or_else(|| "0.0.0.0:8080".into());
-    let listener = tokio::net::TcpListener::bind(&bind).await?;
-    tracing::info!(%bind,"Interfaces ready");
-    axum::serve(
-        listener,
-        routes.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .with_graceful_shutdown(async {
-        let _ = tokio::signal::ctrl_c().await;
-    })
-    .await?;
-    uploads::free_all(&app).await;
-    Ok(())
+        .layer(from_fn_with_state(app.clone(), health::gate))
+        .route("/health/ready", get(health))
+        .layer(from_fn_with_state(limiter, rate_limit::enforce))
+        .layer(
+            // The route and never the address itself, which can name a private interface.
+            TraceLayer::new_for_http()
+                .make_span_with(|request: &Request| {
+                    let route = request.extensions().get::<MatchedPath>();
+                    let route = route.map_or("none", |route| route.as_str());
+                    tracing::info_span!("request", method = %request.method(), route)
+                })
+                .on_response(DefaultOnResponse::new().level(tracing::Level::INFO)),
+        )
+        // The questions of the platform are neither counted nor logged.
+        .merge(health::routes())
+        .layer(from_fn_with_state(app.clone(), health::say_goodbye))
+        .with_state(app)
 }
 
 async fn health(State(app): State<App>) -> Result<Json<Value>> {
