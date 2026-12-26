@@ -46,7 +46,9 @@ stop() { docker kill -s TERM "$name-copy$1"; }
 stopped() { docker wait "$name-copy$1"; docker inspect -f 'out of memory: {{.State.OOMKilled}}' "$name-copy$1"; }
 remove() { docker rm -f "$name-copy$1"; }
 logs() { docker logs "$name-copy$1"; }
-idle() { docker stats --no-stream --format '{{.Name}}: {{.MemUsage}}, {{.CPUPerc}} of one processor' "$name-copy1" "$name-copy2"; }
+idle() { # memory and processor use of each copy, once every ten seconds for two minutes
+  for _ in $(seq 12); do docker stats --no-stream --format '{{.Name}} {{.MemUsage}} {{.CPUPerc}}' "$name-copy1" "$name-copy2"; sleep 9; done
+}
 freeze() { docker pause "$name-$1"; }
 thaw() { docker unpause "$name-$1"; }
 server() { docker run --rm --name $name-job "${pod[@]}" "${settings[@]}" -v $name-old:/old:ro "$image" "$@"; }
