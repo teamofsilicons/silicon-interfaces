@@ -41,6 +41,7 @@ await part("Health", async () => {
     answers("... and so does the public catalog", await call("GET", "/v1/interfaces"), 200);
   });
   await host("freeze postgres");
+  await sleep(1500); // the server remembers the last answer for a second
   const start = Date.now();
   const [live, isReady] = await Promise.all([call("GET", "/healthz"), call("GET", "/readyz")]);
   const seconds = Math.round((Date.now() - start) / 1000);
