@@ -37,7 +37,7 @@ settings=(
 )
 # How a pod runs: nothing can be written but /tmp, no rights, little memory. All copies and the test
 # program share the network of the stand-in, because the server takes http:// neighbours only at localhost.
-pod=(--network "container:$name-stand-in" --read-only --tmpfs /tmp:size=64m --user 65532 --memory 256m --cap-drop ALL
+pod=(--network "container:$name-stand-in" --read-only --tmpfs /tmp:size=64m --user 65532 --memory 256m --memory-swap 256m --cap-drop ALL
   --security-opt no-new-privileges)
 
 # What a test program can ask for, by printing "HOST number command". Copy 2 listens on 8081.
