@@ -17,7 +17,7 @@ A pod is one running copy of the server. It keeps nothing for itself, so any cop
 | `test/` | The test programs, and a stand-in for Accounts and Organizations with made-up people |
 | `with-services.sh` | A throwaway PostgreSQL and S3 for the Rust tests |
 
-GitHub runs `test.sh` for every pull request, and every push to `main`, that changes the server: see [`pod.yml`](../../.github/workflows/pod.yml).
+GitHub runs `test.sh` for every pull request and every push to `main`: see [`backend.yml`](../../.github/workflows/backend.yml). A push to `main` also goes live, but only while the variable `SILICON_DEPLOYS` is `on`.
 
 ## Run it on your own computer
 

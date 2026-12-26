@@ -1,0 +1,34 @@
+# Builds the image that the pods run and tests exactly this image with deploy/pods/test.sh: for every pull request, and for
+# every merge to main. A merge goes live only while the variable SILICON_DEPLOYS is `on`. Until then it is built and tested, no more.
+# How it works and what to do when it is stuck: DEPLOYS.md in teamofsilicons/silicon-infrastructure.
+# The tests of the server's own code are in pod-server.yml.
+name: Backend
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions: {}
+
+# Pull requests: only the newest commit is checked. main: one release at a time, and of the waiting ones only the newest stays.
+concurrency:
+  group: backend-${{ github.event_name == 'pull_request' && github.ref || 'main' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+    uses: teamofsilicons/silicon-infrastructure/.github/workflows/check.yml@main
+
+  deploy:
+    if: github.event_name == 'push'
+    permissions:
+      contents: read
+      id-token: write
+      statuses: read
+    uses: teamofsilicons/silicon-infrastructure/.github/workflows/deploy.yml@main
+    secrets:
+      aws_account: ${{ secrets.SILICON_AWS_ACCOUNT }}

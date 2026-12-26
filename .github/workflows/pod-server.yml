@@ -1,6 +1,6 @@
 name: Server tests
 
-# All Rust tests, on the kind of machine the pods run on. pod.yml tests the finished image.
+# All Rust tests, on the kind of machine the pods run on. backend.yml tests the finished image.
 on:
   push:
     branches: [next/pods]
