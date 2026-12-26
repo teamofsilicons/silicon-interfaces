@@ -16,11 +16,11 @@ needs:
   valkey: false
   other: []
 env:
+  # TRUSTED_PROXY_NETWORKS is not listed: the infrastructure sets it for every app by itself.
   SILICON_INTERFACES_BACKEND_URL: This server's own public address. Every link to a file starts with it, and links are saved
   SILICON_ACCOUNTS_BACKEND_URL: Where Accounts answers
   SILICON_ORGANIZATIONS_BACKEND_URL: Where Organizations answers
   INTERFACES_UPLOADS_BUCKET: The bucket for uploads
-  TRUSTED_PROXY_NETWORKS: Networks of the load balancer. Only from there does X-Forwarded-For name the visitor; without it all visitors share one limit
   INTERFACES_DATABASE_CONNECTIONS: Most database connections of one copy (5)
   INTERFACES_BIND: Address and port to listen on (0.0.0.0:8080)
   INTERFACES_UPLOAD_QUOTA_BYTES: Room for all uploads together (10 GiB)
