@@ -1,5 +1,6 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
+  "regions": ["bom1"],
   "framework": null,
   "outputDirectory": "public",
   "git": { "deploymentEnabled": { "next/pods": false } },
