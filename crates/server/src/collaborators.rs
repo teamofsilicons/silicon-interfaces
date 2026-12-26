@@ -386,24 +386,39 @@ async fn leave(
 
 async fn people(State(app): State<App>, headers: HeaderMap) -> Result<Json<Value>> {
     let a = actor(&app, &headers).await?;
+    Ok(Json(json!({"items":known(&app, &a.uuid).await?})))
+}
+/// Everybody with whom this person exchanged invitations, the closest first.
+pub(crate) async fn known(app: &App, uuid: &str) -> Result<Vec<Value>> {
     // Count committed invitation events, not the current pending invitation row.
     // Idempotency receipts do not append events, so retries never inflate ranking.
-    let rows=sqlx::query("SELECT CASE WHEN actor_uuid=$1 THEN detail->>'target_uuid' ELSE actor_uuid END peer,count(*) FILTER(WHERE actor_uuid=$1)::bigint sent,count(*) FILTER(WHERE detail->>'target_uuid'=$1)::bigint received,max(created_at)::text last_invited_at FROM events WHERE action='creator_invited' AND (actor_uuid=$1 OR detail->>'target_uuid'=$1) AND detail->>'target_uuid' IS NOT NULL AND detail->>'target_uuid' NOT LIKE 'org:%' GROUP BY peer ORDER BY 2*count(*) FILTER(WHERE actor_uuid=$1)+count(*) FILTER(WHERE detail->>'target_uuid'=$1) DESC,max(created_at) DESC LIMIT 1000").bind(&a.uuid).fetch_all(&app.db).await?;
-    let mut items = Vec::new();
-    for row in rows {
-        let peer: String = row.get("peer");
-        if peer == a.uuid {
-            continue;
-        }
-        let profile: Option<Value> = sqlx::query_scalar(
-            "SELECT target FROM invitations WHERE target_uuid=$1 ORDER BY created_at DESC LIMIT 1",
-        )
-        .bind(&peer)
-        .fetch_optional(&app.db)
-        .await?;
-        let profile=match profile {Some(p)=>p,None=>sqlx::query_scalar::<_,Value>("SELECT c FROM interfaces i CROSS JOIN LATERAL jsonb_array_elements(i.state->'creators') c WHERE c->>'uuid'=$1 LIMIT 1").bind(&peer).fetch_optional(&app.db).await?.unwrap_or(json!({}))};
-        let profile = app.config.current_links(profile);
-        items.push(json!({"uuid":peer,"id":profile["id"],"display_name":profile["display_name"],"pfp_url":profile["pfp_url"],"sent":row.get::<i64,_>("sent"),"received":row.get::<i64,_>("received"),"last_invited_at":row.get::<String,_>("last_invited_at")}));
-    }
-    Ok(Json(json!({"items":items})))
+    let rows = sqlx::query(
+        "WITH peers AS (
+          SELECT CASE WHEN actor_uuid=$1 THEN detail->>'target_uuid' ELSE actor_uuid END peer,
+           count(*) FILTER(WHERE actor_uuid=$1)::bigint sent,
+           count(*) FILTER(WHERE detail->>'target_uuid'=$1)::bigint received,
+           max(created_at) last_invited_at
+          FROM events
+          WHERE action='creator_invited' AND (actor_uuid=$1 OR detail->>'target_uuid'=$1)
+           AND detail->>'target_uuid' IS NOT NULL AND detail->>'target_uuid' NOT LIKE 'org:%'
+          GROUP BY peer ORDER BY 2*count(*) FILTER(WHERE actor_uuid=$1)+count(*) FILTER(WHERE detail->>'target_uuid'=$1) DESC,max(created_at) DESC
+          LIMIT 1000
+         )
+         SELECT peer,sent,received,last_invited_at::text,COALESCE(
+          (SELECT target FROM invitations WHERE target_uuid=peer ORDER BY created_at DESC LIMIT 1),
+          (SELECT c FROM interfaces i CROSS JOIN LATERAL jsonb_array_elements(i.state->'creators') c
+           WHERE i.state->'creators' @> jsonb_build_array(jsonb_build_object('uuid',peer)) AND c->>'uuid'=peer LIMIT 1),
+          '{}') profile
+         FROM peers WHERE peer<>$1 ORDER BY 2*sent+received DESC,peers.last_invited_at DESC",
+    )
+    .bind(uuid)
+    .fetch_all(&app.db)
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|row| {
+            let profile = app.config.current_links(row.get("profile"));
+            json!({"uuid":row.get::<String,_>("peer"),"id":profile["id"],"display_name":profile["display_name"],"pfp_url":profile["pfp_url"],"sent":row.get::<i64,_>("sent"),"received":row.get::<i64,_>("received"),"last_invited_at":row.get::<String,_>("last_invited_at")})
+        })
+        .collect())
 }

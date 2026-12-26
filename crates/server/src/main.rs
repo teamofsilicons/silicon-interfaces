@@ -33,6 +33,8 @@ mod keys;
 mod links;
 #[cfg(test)]
 mod links_tests;
+#[cfg(test)]
+mod lists_tests;
 mod move_data;
 #[cfg(test)]
 mod move_data_tests;
