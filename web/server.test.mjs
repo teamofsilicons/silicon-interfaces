@@ -94,7 +94,7 @@ test('public catalog fetches live API data and handles discovery failures', asyn
     assert.match(html,/<input[^>]+type="search"[^>]+name="q"[^>]+value="missing"/);
     assert.match(html,/<button[^>]+type="submit"/);
     assert.match(html,/No interfaces match that search/);
-    assert.match(html,/<a[^>]+href="\/">See all interfaces<\/a>/);
+    assert.match(html,/<a[^>]+href="\/"[^>]*>(?:<span[^>]*>)*See all interfaces(?:<\/span>)*<\/a>/);
     apiMode='ok';
   });
   await t.test('rejects unsafe URLs and serves local typeface assets', async()=>{

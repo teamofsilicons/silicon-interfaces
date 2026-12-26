@@ -12,9 +12,7 @@
     "build:ui": "node ui-src/build.mjs"
   },
   "dependencies": {
-    "@radix-ui/react-dialog": "1.2.0",
-    "lucide-react": "1.52.0",
-    "motion": "14.0.0",
+    "@teamofsilicons/silicon-ui": "0.10.0",
     "react": "19.2.8",
     "react-dom": "19.2.8"
   },
