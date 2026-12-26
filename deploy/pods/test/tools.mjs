@@ -17,7 +17,8 @@ export const sha256 = (bytes) => crypto.createHash("sha256").update(bytes).diges
 let passed = 0;
 const failures = [];
 const short = (v) => { const s = typeof v === "string" ? v : JSON.stringify(v); return s?.length > 400 ? `${s.slice(0, 400)}...` : s; };
-export function check(name, came, expected = true) {
+export function check(name, came, ...wanted) {
+  const expected = wanted.length ? wanted[0] : true;
   if (isDeepStrictEqual(came, expected)) { passed++; console.log(`PASS  ${name}`); return true; }
   failures.push(name);
   console.log(`FAIL  ${name}: expected ${short(expected)}, came back ${short(came)}`);
