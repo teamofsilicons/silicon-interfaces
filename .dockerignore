@@ -1,0 +1,12 @@
+# Only what the Dockerfile copies. Everything else stays out: .git, target, node_modules, local data.
+*
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!crates
+!migrations
+!vendor
+**/.env*
+**/target
+**/node_modules
+**/*.md
