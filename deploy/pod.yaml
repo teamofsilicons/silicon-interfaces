@@ -1,0 +1,55 @@
+# What the pods of Interfaces need. The infrastructure project turns this into Kubernetes files; the
+# format is the same for all our projects. Names and meanings only: no value stands here.
+name: interfaces
+group: core
+host: backend.interfaces.teamofsilicons.com
+serve: ["/server", "serve"]
+migrate: ["/server", "migrate"]
+port: 8080
+needs:
+  postgres: true
+  files:
+    - name: uploads
+      holds: Pictures of interfaces and the programs that creators release
+      env: INTERFACES_UPLOADS_BUCKET
+      browser: false             # every file goes through the server, which checks who may have it
+  valkey: false
+  other: []
+env:
+  SILICON_INTERFACES_BACKEND_URL: This server's own public address. Every link to a file starts with it, and links are saved
+  SILICON_ACCOUNTS_BACKEND_URL: Where Accounts answers
+  SILICON_ORGANIZATIONS_BACKEND_URL: Where Organizations answers
+  INTERFACES_UPLOADS_BUCKET: The bucket for uploads
+  TRUSTED_PROXY_NETWORKS: Networks of the load balancer. Only from there does X-Forwarded-For name the visitor; without it all visitors share one limit
+  INTERFACES_DATABASE_CONNECTIONS: Most database connections of one copy (5)
+  INTERFACES_BIND: Address and port to listen on (0.0.0.0:8080)
+  INTERFACES_UPLOAD_QUOTA_BYTES: Room for all uploads together (10 GiB)
+  INTERFACES_UPLOAD_CONCURRENCY: Uploads at the same time, over all copies (4)
+  INTERFACES_UPLOAD_TIMEOUT_SECONDS: Longest time for one upload (900)
+  INTERFACES_DEVELOPER_PROXY_IP: Address of the Developer server, which may ask more often than one visitor
+secrets:
+  - INTERFACES_DATABASE_URL
+  - INTERFACES_SEAL_KEY          # must stay the same for ever, or saved answers can't be read
+  - ACCOUNTS_INTERNAL_TOKEN      # the same value as in Accounts
+  - INTERFACES_SITE_TOKEN        # the same value as for the public site
+  - INTERFACES_CELLS_LINK_TOKEN  # the same value as in Cells, which doesn't exist yet
+optional:                        # the server starts without these
+  - SILICON_ACCOUNTS_BACKEND_URL
+  - SILICON_ORGANIZATIONS_BACKEND_URL
+  - INTERFACES_DATABASE_CONNECTIONS
+  - INTERFACES_BIND
+  - INTERFACES_UPLOAD_QUOTA_BYTES
+  - INTERFACES_UPLOAD_CONCURRENCY
+  - INTERFACES_UPLOAD_TIMEOUT_SECONDS
+  - INTERFACES_DEVELOPER_PROXY_IP
+  - INTERFACES_SITE_TOKEN
+  - INTERFACES_CELLS_LINK_TOKEN
+calls: [accounts, organizations]
+size: { cpu: 100m, memory: 128Mi, memory_limit: 256Mi, tmp: 64Mi }
+scale: { min: 1, max: 6, cpu_percent: 70 }
+max_request_mb: 512
+max_request_seconds: 900
+stop_seconds: 30
+live_connections: false
+jobs: []                         # the server does its timed work itself, and one copy at a time
+data_today: postgres on the server, files   # both on the app's own server; move-data copies the files
