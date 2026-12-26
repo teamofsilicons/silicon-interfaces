@@ -351,7 +351,11 @@ async fn download(
     };
     let is_image = row.get::<String, _>("category") == "image";
     let filename = row.get::<String, _>("filename");
-    let encoded = url::form_urlencoded::byte_serialize(filename.as_bytes()).collect::<String>();
+    // Made for forms: there a plus sign is a space, and a star is allowed. In this header not.
+    let encoded = url::form_urlencoded::byte_serialize(filename.as_bytes())
+        .collect::<String>()
+        .replace('+', "%20")
+        .replace('*', "%2A");
     Ok(axum::http::Response::builder()
         .header(
             "Content-Type",

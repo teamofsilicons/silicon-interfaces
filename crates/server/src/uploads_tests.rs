@@ -194,16 +194,21 @@ async fn files_come_back_as_they_were_sent() {
         .unwrap();
     let png = png.into_inner();
     let (status, answer) = site
-        .send("image", "%F0%9F%A5%94+1.png", "image/png", png.clone())
+        .send(
+            "image",
+            "%F0%9F%A5%94+1%2B2%2A.png",
+            "image/png",
+            png.clone(),
+        )
         .await
         .unwrap();
     assert_eq!(status, 200, "{answer}");
-    assert_eq!(answer["upload"]["filename"], "🥔 1.png");
+    assert_eq!(answer["upload"]["filename"], "🥔 1+2*.png");
     let file = site.get(&answer["upload"]).await;
     assert_eq!(file.headers()["content-type"], "image/png");
     assert_eq!(
         file.headers()["content-disposition"],
-        "inline; filename*=UTF-8''%F0%9F%A5%94+1.png"
+        "inline; filename*=UTF-8''%F0%9F%A5%94%201%2B2%2A.png"
     );
     assert!(file.bytes().await.unwrap() == png);
     for (key, kind, body) in [
