@@ -34,6 +34,25 @@ await part("Starting", async () => {
   check(`the source has ${routes.length} routes, and this test can read them all`, routes.length > 25 && !routes.some((r) => r.path === "?") && !/\.(nest|route_service|fallback|nest_service)\(/.test(source));
 });
 
+await part("The encrypted connection to the database", async () => {
+  await call("GET", "/health/ready");
+  const connections = (await sql("SELECT ssl, count(*) FROM pg_stat_ssl JOIN pg_stat_activity USING(pid) WHERE backend_type='client backend' AND application_name<>'tests' GROUP BY 1")).map(([ssl]) => ssl);
+  check("migrate and serve work with two authorities of which the second is the right one, and every connection is encrypted", connections, ["t"]);
+  const never = async (what, address) => {
+    await host("remove 2");
+    await host(`start 2 -e 'INTERFACES_DATABASE_URL=postgres://postgres@${address}'`);
+    await until("the server", async () => (await call("GET", "/healthz", { copy: 1 })).status === 200, 30);
+    const statuses = new Set();
+    for (let i = 0; i < 10; i++) { statuses.add((await call("GET", "/readyz", { copy: 1 })).status); await sleep(1000); }
+    check(`${what}: the server never becomes ready`, [...statuses], [503]);
+  };
+  await never("only the wrong authority", "postgres:5432/interfaces?sslmode=verify-full&sslrootcert=/certificates/wrong.pem");
+  await never("a certificate for another name", "another-name:5432/interfaces?sslmode=verify-full&sslrootcert=/certificates/rds.pem");
+  await host("remove 2");
+  await host("start 2");
+  await ready(1);
+});
+
 await part("Health", async () => {
   for (const path of ["/healthz", "/readyz", "/health/ready"]) answers(`GET ${path}`, await call("GET", path), 200);
   await withFaults([{ path: ".", mode: "down" }], async () => {

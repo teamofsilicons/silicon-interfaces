@@ -22,6 +22,7 @@ env:
   SILICON_ORGANIZATIONS_BACKEND_URL: Where Organizations answers
   INTERFACES_UPLOADS_BUCKET: The bucket for uploads
   INTERFACES_DATABASE_CONNECTIONS: Most database connections of one copy (5)
+  INTERFACES_THREADS: How many threads the server uses (2)
   INTERFACES_BIND: Address and port to listen on (0.0.0.0:8080)
   INTERFACES_UPLOAD_QUOTA_BYTES: Room for all uploads together (10 GiB)
   INTERFACES_UPLOAD_CONCURRENCY: Uploads at the same time, over all copies (4)
@@ -37,6 +38,7 @@ optional:                        # the server starts without these
   - SILICON_ACCOUNTS_BACKEND_URL
   - SILICON_ORGANIZATIONS_BACKEND_URL
   - INTERFACES_DATABASE_CONNECTIONS
+  - INTERFACES_THREADS
   - INTERFACES_BIND
   - INTERFACES_UPLOAD_QUOTA_BYTES
   - INTERFACES_UPLOAD_CONCURRENCY

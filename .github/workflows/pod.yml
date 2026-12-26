@@ -45,8 +45,5 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - run: docker image ls tos-interfaces-server
-      - name: Two copies together
-        run: deploy/pods/two-copies.sh
-      - name: Every address, and moving old files
-        if: ${{ !cancelled() }}
-        run: deploy/pods/backend-test.sh
+      - name: Two copies together, every address, and moving old files
+        run: deploy/pods/test.sh tos-interfaces-server

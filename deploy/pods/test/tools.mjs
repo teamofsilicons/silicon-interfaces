@@ -38,7 +38,7 @@ export async function part(name, run) {
 export function finish() {
   console.log(`\n${passed} passed, ${failures.length} failed`);
   for (const name of failures) console.log(`  failed: ${name}`);
-  process.exit(failures.length ? 1 : 0);
+  process.exit(failures.length || !passed ? 1 : 0); // a test that checked nothing has not passed
 }
 /** Waits until `ask` gives something true, and returns that. */
 export async function until(what, ask, seconds = 60) {
@@ -146,7 +146,7 @@ export function sql(text) {
     };
     const rows = [];
     let data = Buffer.alloc(0), asked = false, error;
-    socket.on("connect", () => send("", Buffer.concat([Buffer.from([0, 3, 0, 0]), Buffer.from("user\0postgres\0database\0interfaces\0\0")])));
+    socket.on("connect", () => send("", Buffer.concat([Buffer.from([0, 3, 0, 0]), Buffer.from("user\0postgres\0database\0interfaces\0application_name\0tests\0\0")])));
     socket.on("error", failed);
     socket.on("data", (more) => {
       data = Buffer.concat([data, more]);
