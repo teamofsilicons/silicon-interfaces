@@ -25,6 +25,8 @@ cargo test -p silicon-interfaces-cli
 python3 scripts/package-cli.py --help      # build the package for Silicon Apps
 ```
 
+GitHub builds the packages for all systems when a tag like `cli-v0.2.0` is pushed: see [`cli.yml`](../../.github/workflows/cli.yml). It publishes nothing.
+
 ## Settings and addresses
 
 | Flag | Environment variable | What it is |
