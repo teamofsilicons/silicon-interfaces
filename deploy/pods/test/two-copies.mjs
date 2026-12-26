@@ -101,7 +101,7 @@ await part("Timed work happens once", async () => {
     await Promise.all(Array.from({ length: 8 }, (_, i) => create(`timed-${i}`, { copy: i % 2 })));
     await until("all acknowledgements", async () => (await sql("SELECT count(*) FROM operations WHERE NOT accounts_acknowledged"))[0][0] === "0", 90);
   });
-  await sleep(6000);
+  await sleep(65_000); // each copy looks once a minute for what another one left behind
   const keys = (await asked("/sync/ack$")).map((c) => c.body.key);
   check("Accounts got one acknowledgement for each save, not one from each copy", [keys.length, new Set(keys).size], Array(2).fill(Number((await sql("SELECT count(*) FROM operations"))[0][0])));
 
@@ -200,7 +200,8 @@ await part("Both are removed and started again, with nothing kept", async () => 
   check("every interface is there", [one[0].interfaces?.length, await sql("SELECT interface_id,state::text,revision FROM interfaces ORDER BY 1")], [rows.length, rows]);
   for (const [path, sum] of Object.entries(kept)) check(`the file ${path.slice(-12)} is there, byte for byte`, sha256((await call("GET", path, { as: "mira", copy: TWO })).bytes), sum);
   check("a save from before can be repeated and still gives its secret", (await create("omega", { key })).body, made.body);
-  await until("the late acknowledgement", async () => (await asked("/sync/ack$")).some((c) => c.body.interface_id === "omega" && c.status === 200), 30);
+  // The removed copy may have claimed it for a minute, and the others look once a minute.
+  await until("the late acknowledgement", async () => (await asked("/sync/ack$")).some((c) => c.body.interface_id === "omega" && c.status === 200), 150);
   check("an acknowledgement that was still due is sent after the start", true);
 });
 
