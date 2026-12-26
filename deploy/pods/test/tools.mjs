@@ -16,11 +16,19 @@ export const sha256 = (bytes) => crypto.createHash("sha256").update(bytes).diges
 // ---- checks ----------------------------------------------------------------------------------
 let passed = 0;
 const failures = [];
-const short = (v) => { const s = typeof v === "string" ? v : JSON.stringify(v); return s?.length > 400 ? `${s.slice(0, 400)}...` : s; };
+const cut = (text, most) => (text.length > most ? `${text.slice(0, most)}...` : text);
+// Even made-up secrets stay out of what we print, so that a real one never gets in either.
+const secrets = Object.entries(process.env).filter(([name, value]) => /KEY|TOKEN/.test(name) && value).map(([, value]) => value);
+const hide = (text) => secrets.reduce((t, s) => t.replaceAll(s, "(hidden)"), text).replace(/sif_secret_[\w-]*|eyJ[\w.-]*|Bearer \S+/g, "(hidden)");
+const short = (v) => cut(hide((typeof v === "string" ? v : JSON.stringify(v)) ?? "nothing"), 400);
+/** GitHub shows this on the page of the run, also to somebody who can't open the log. */
+function mark(kind, text) {
+  if (process.env.GITHUB_ACTIONS) console.log(`::${kind}::${text.replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A")}`);
+}
 export function check(name, came, ...wanted) {
   const expected = wanted.length ? wanted[0] : true;
   if (isDeepStrictEqual(came, expected)) { passed++; console.log(`PASS  ${name}`); return true; }
-  failures.push(name);
+  failures.push([name, short(expected), short(came)]);
   console.log(`FAIL  ${name}: expected ${short(expected)}, came back ${short(came)}`);
   return false;
 }
@@ -37,7 +45,12 @@ export async function part(name, run) {
 }
 export function finish() {
   console.log(`\n${passed} passed, ${failures.length} failed`);
-  for (const name of failures) console.log(`  failed: ${name}`);
+  for (const [name] of failures) console.log(`  failed: ${name}`);
+  if (failures.length || !passed) {
+    const most = Math.max(30, Math.floor(1300 / Math.max(1, failures.length) / 3)); // 1,500 characters are shown
+    const lines = failures.map(([name, expected, came]) => `${cut(name, most)}: expected ${cut(expected, most)}, came back ${cut(came, most)}`);
+    mark("error", [`${process.argv[1].split("/").at(-1)}: ${passed} passed, ${failures.length} failed`, ...lines].join("\n"));
+  }
   process.exit(failures.length || !passed ? 1 : 0); // a test that checked nothing has not passed
 }
 /** Waits until `ask` gives something true, and returns that. */

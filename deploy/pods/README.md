@@ -28,7 +28,7 @@ docker build -t tos-interfaces-server .
 deploy/pods/test.sh tos-interfaces-server
 ```
 
-Each check prints a line with `PASS`, or `FAIL` with what it expected and what came back. A script goes on after a failure and ends with an error. It opens no ports on your computer and removes its containers at the end. Run one at a time: both use the same names, which start with `tos-interfaces-pods`.
+Each check prints a line with `PASS`, or `FAIL` with what it expected and what came back. A script goes on after a failure and ends with an error. On GitHub, the failures and a summary also stand on the page of the run. It opens no ports on your computer and removes its containers at the end. Run one at a time: both use the same names, which start with `tos-interfaces-pods`.
 
 `two-copies.sh` and `backend-test.sh` also run alone, and take the name of the image too.
 

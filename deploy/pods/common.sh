@@ -72,7 +72,7 @@ run_tests() { # the program in test/
   docker run -d --name $name-s3 --network $name --network-alias s3 adobe/s3mock:4.7.0 >/dev/null || exit 1
   docker run -d --name $name-stand-in --network $name "${secrets[@]}" $name-test node stand-in.mjs >/dev/null || exit 1
   for _ in $(seq 90); do docker exec $name-postgres pg_isready -qh 127.0.0.1 -U postgres && break; sleep 1; done
-  docker run --rm --name $name-tests --network "container:$name-stand-in" -v $name-old:/old -e INTERFACES_UPLOADS_BUCKET=$bucket \
+  docker run --rm --name $name-tests --network "container:$name-stand-in" -v $name-old:/old -e GITHUB_ACTIONS -e INTERFACES_UPLOADS_BUCKET=$bucket \
     "${secrets[@]}" $name-test node "$1" |
     while IFS= read -r line; do
       case "$line" in
