@@ -83,12 +83,22 @@ pub(crate) async fn setup(
     let task = tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
     });
-    let app = app(db, &origin);
+    let app = app(db, &origin).await;
+    let bucket = app.files.s3.create_bucket().bucket(&app.files.bucket);
+    bucket
+        .send()
+        .await
+        .expect("set INTERFACES_TEST_S3_URL to a stand-in for S3");
     (app, mock, task, admin, name)
 }
 /// The server's own state, with Accounts at `origin`.
-pub(crate) fn app(db: PgPool, origin: &str) -> App {
+pub(crate) async fn app(db: PgPool, origin: &str) -> App {
+    // Without a stand-in for S3, only tests that store no file work.
+    let s3 = std::env::var("INTERFACES_TEST_S3_URL").unwrap_or("http://127.0.0.1:1".into());
+    let bucket = format!("test-{}", Uuid::new_v4());
     App {
+        files: files::Files::connect(bucket, Some(s3)).await,
+        uploading: Default::default(),
         db,
         accounts: AccountsClient::new(origin).unwrap(),
         issuer: Default::default(),
@@ -100,7 +110,6 @@ pub(crate) fn app(db: PgPool, origin: &str) -> App {
             internal_token: "test-only".into(),
             cells_link_token: Some("test-only-cells-link-token-32-bytes".into()),
             public_url: "http://localhost".into(),
-            data_dir: std::env::temp_dir(),
             upload_quota_bytes: 1024 * 1024 * 1024,
             upload_concurrency: 4,
             upload_timeout: std::time::Duration::from_secs(60),
@@ -898,109 +907,6 @@ async fn upload_quota_and_slots_are_enforced_across_concurrent_requests() {
     // bytes remain counted until their staged data has been cleaned up.
     assert!(uploads::reserve(&app, Uuid::new_v4(), 80).await.is_ok());
     cleanup(app, task, admin, name).await;
-}
-
-#[tokio::test]
-#[ignore = "requires isolated PostgreSQL; run with INTERFACES_TEST_ADMIN_URL and --ignored"]
-async fn upload_cleanup_preserves_committed_and_live_files() {
-    let (mut app, _, task, admin, name) = setup(0).await;
-    let dir = std::env::temp_dir().join(format!("interfaces-upload-test-{}", Uuid::new_v4()));
-    tokio::fs::create_dir(&dir).await.unwrap();
-    Arc::get_mut(&mut app.config).unwrap().data_dir = dir.clone();
-    let creator = actor_fixture();
-    let interface = proposed(&creator);
-    sqlx::query("INSERT INTO interfaces(interface_id,state,revision) VALUES($1,$2,1)")
-        .bind(&interface.interface_id)
-        .bind(serde_json::to_value(&interface).unwrap())
-        .execute(&app.db)
-        .await
-        .unwrap();
-    let committed = Uuid::new_v4();
-    tokio::fs::write(dir.join(committed.to_string()), b"committed")
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO uploads(id,interface_id,filename,content_type,category,size,sha256,path) VALUES($1,$2,'file','application/octet-stream','release',9,'hash',$3)")
-        .bind(committed).bind(&interface.interface_id).bind(dir.join(committed.to_string()).to_string_lossy().as_ref()).execute(&app.db).await.unwrap();
-    let old = uploads::reserve(&app, committed, 20).await.unwrap();
-    tokio::fs::write(dir.join(format!("{old}.part")), b"stale")
-        .await
-        .unwrap();
-    let orphan = Uuid::new_v4();
-    let orphan_reservation = uploads::reserve(&app, orphan, 20).await.unwrap();
-    tokio::fs::write(dir.join(orphan.to_string()), b"orphan")
-        .await
-        .unwrap();
-    tokio::fs::write(dir.join(format!("{orphan_reservation}.part")), b"stale")
-        .await
-        .unwrap();
-    let live_id = Uuid::new_v4();
-    let expired = uploads::reserve(&app, live_id, 20).await.unwrap();
-    let active = uploads::reserve(&app, live_id, 20).await.unwrap();
-    tokio::fs::write(dir.join(live_id.to_string()), b"live")
-        .await
-        .unwrap();
-    tokio::fs::write(dir.join(format!("{active}.part")), b"active")
-        .await
-        .unwrap();
-    sqlx::query(
-        "UPDATE upload_reservations SET expires_at=now()-interval '1 second' WHERE id=ANY($1)",
-    )
-    .bind(vec![old, orphan_reservation, expired])
-    .execute(&app.db)
-    .await
-    .unwrap();
-    uploads::sweep_expired(&app).await.unwrap();
-    assert_eq!(
-        tokio::fs::read(dir.join(committed.to_string()))
-            .await
-            .unwrap(),
-        b"committed"
-    );
-    assert!(!dir.join(orphan.to_string()).exists());
-    assert!(!dir.join(format!("{old}.part")).exists());
-    assert!(!dir.join(format!("{orphan_reservation}.part")).exists());
-    assert_eq!(
-        tokio::fs::read(dir.join(live_id.to_string()))
-            .await
-            .unwrap(),
-        b"live"
-    );
-    assert_eq!(
-        tokio::fs::read(dir.join(format!("{active}.part")))
-            .await
-            .unwrap(),
-        b"active"
-    );
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM upload_reservations")
-            .fetch_one(&app.db)
-            .await
-            .unwrap(),
-        1
-    );
-    tokio::fs::remove_dir_all(&dir).await.unwrap();
-    cleanup(app, task, admin, name).await;
-}
-
-#[tokio::test]
-async fn upload_stream_enforces_reserved_bytes_and_deadline() {
-    let path = std::env::temp_dir().join(format!("interfaces-stream-test-{}", Uuid::new_v4()));
-    let too_large = uploads::write_file(&path, axum::body::Body::from("12345"), 4)
-        .await
-        .unwrap_err();
-    assert_eq!(too_large.status, StatusCode::PAYLOAD_TOO_LARGE);
-    tokio::fs::remove_file(&path).await.unwrap();
-    let stalled = axum::body::Body::from_stream(futures_util::stream::pending::<
-        std::result::Result<Vec<u8>, std::io::Error>,
-    >());
-    let timed = uploads::before_deadline(
-        std::time::Duration::from_millis(25),
-        uploads::write_file(&path, stalled, 4),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(timed.status, StatusCode::REQUEST_TIMEOUT);
-    let _ = tokio::fs::remove_file(&path).await;
 }
 
 #[tokio::test]

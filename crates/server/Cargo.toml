@@ -19,17 +19,21 @@ uuid.workspace = true
 chrono.workspace = true
 axum = { version = "0.8", features = ["macros"] }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "json", "uuid", "migrate", "macros", "tls-rustls-ring-native-roots"] }
-tower-http = { version = "0.7", features = ["trace", "cors", "limit", "fs"] }
+tower-http = { version = "0.7", features = ["trace"] }
 sha2 = "0.10"
 subtle = "2"
 aes-gcm = "0.10"
 base64 = "0.22"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 anyhow = "1"
 url = "2"
 futures-util = "0.3"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
 tokio-util = { version = "0.7", features = ["io"] }
+bytes = "1"
+# Without the parts for signing in with a browser or another program: a pod needs neither.
+aws-config = { version = "1.12", default-features = false, features = ["default-https-client", "rt-tokio"] }
+aws-sdk-s3 = { version = "1.152", default-features = false, features = ["default-https-client", "http-1x", "rt-tokio"] }
 [dev-dependencies]
 ring = "0.17"

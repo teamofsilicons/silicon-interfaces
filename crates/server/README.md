@@ -8,12 +8,12 @@ The HTTP service that keeps the list of interfaces: who created them, how people
 
 ## How it works
 
-1. `src/main.rs` reads the settings, connects to PostgreSQL, applies the files in `migrations/`, and starts the server and two background jobs.
+1. `src/main.rs` reads the command and the settings. `serve` starts the server and two background jobs, `migrate` applies the files in `migrations/`, and `move-data` copies files from an old server.
 2. `src/rate_limit.rs` counts requests per address: 120 a minute, or 12,000 for the Developer server and local callers. The public site names its visitor and proves itself with a shared secret, so each visitor is counted separately.
 3. For anything that needs a sign-in, `actor()` in `main.rs` checks the token's signature with the keys from Accounts and its issuer against the one Accounts names in `/.well-known/openid-configuration`. It accepts only sessions made for `silicon-interfaces` or `developer`, and asks Accounts who it is. Then it asks Organizations what the person may publish for a team.
 4. `src/registry.rs` handles interfaces and `src/collaborators.rs` handles invitations. The rules for what is valid are in [`core`](../core/README.md).
 5. Every change goes through `mutate()` in `registry.rs`. It saves the intended change first, sends it to Accounts, and only then makes it current. After a crash or a lost answer, the same request with the same `Idempotency-Key` finishes the change instead of repeating it.
-6. `src/uploads.rs` reserves space, writes the file, checks it, then records it. A job removes unfinished files every minute.
+6. `src/uploads.rs` reserves space, sends the file to S3 in parts of 8 MiB, asks again who may do this, and then saves the row in `uploads`. Nothing is written to disk. Every attempt writes its own object, and the row names the one that counts. A job removes the objects of unfinished attempts, every minute.
 7. `src/recovery.rs` tells Accounts, every five seconds if needed, that a new secret has been saved safely.
 
 ## Main addresses
@@ -48,12 +48,33 @@ deploy/pods/with-services.sh cargo test -p silicon-interfaces-server -- --includ
 ## Where data is kept
 
 - **PostgreSQL:** each interface is one JSON value in `interfaces.state`. `operations` holds changes in progress and their answers, encrypted with the seal key. `events` is the history.
-- **`INTERFACES_DATA_DIR`:** the uploaded files, named by their ID.
+- **S3 bucket `INTERFACES_UPLOADS_BUCKET`:** the uploaded files. `uploads.object` is the name of a file's object. The older column `uploads.path` is where the file was on the old server's disk; nothing reads it except `move-data`.
+
+## Move files from an old server
+
+Older versions kept the uploaded files in a folder on the server. Copy the database first, then run:
+
+```sh
+interfaces-api migrate
+interfaces-api move-data --from /copy/of/the/old/folder
+```
+
+It needs only the database, the bucket and AWS access. It reads the folder and never changes it. For
+every row in `uploads` without an object it finds the file by the last part of `path`, compares size
+and SHA-256 with the row, copies the file, reads the copy back, compares again, and only then saves the
+object's name. At the end it compares all files in the bucket with all rows, and logs the counts, the
+total size and a checksum over everything.
+
+- It stops with an error at the first difference. Solve it and run it again: finished files are not copied twice.
+- Missing files are listed first, and nothing is copied while one is missing. If a file is really lost,
+  name it: `--without UPLOAD_ID`.
+- Files that no row knows are listed and not copied.
 
 ## Things that surprise people
 
 - A change must name the `revision` it starts from. An older one is refused, so nobody overwrites newer work.
 - While a change waits for Accounts, other changes to that interface are refused. Send the same request again to finish it.
 - Listings store the full address of each uploaded file, and copies of their creators' profile photo links. Some name the addresses of before December 2026. Saved rows are never rewritten: `src/links.rs` gives an old link today's address when a row is read. Accounts keeps its own copies of logo links.
+- A finished upload can't be removed by the clean-up: the row is saved only while the attempt still holds its reservation, and the clean-up takes the reservation first.
 - Losing the seal key makes saved answers, including interrupted secret changes, unreadable.
 - The Cell routes are off until Silicon Cloud exists; see [TODO.md](../../TODO.md).

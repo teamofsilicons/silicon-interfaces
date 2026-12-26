@@ -51,7 +51,7 @@ pub(crate) async fn accounts(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    (tests::app(db, &origin), origin, task)
+    (tests::app(db, &origin).await, origin, task)
 }
 async fn sign_in(app: &App, token: &str) -> Result<Account> {
     let mut headers = HeaderMap::new();
