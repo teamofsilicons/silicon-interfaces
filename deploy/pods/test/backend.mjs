@@ -503,6 +503,8 @@ await part("move-data", async () => {
     }
     return wrong;
   };
+  // What refused and repeated uploads left behind is cleaned up after five minutes. Not today.
+  await sql("UPDATE upload_reservations SET expires_at=now()-interval '1 second'");
   const uploadsBefore = await sql("SELECT id,filename,size,sha256,path FROM uploads ORDER BY id");
   fs.mkdirSync(old, { recursive: true });
   check("an empty folder, and no old files", (await move()).code, 0);
@@ -549,6 +551,7 @@ await part("move-data", async () => {
   check(`a run that is killed halfway, with ${half} of 20 files left`, half > 0 && half < 20);
   await sql("DROP TRIGGER slow ON uploads");
   check("the next run finishes it", [(await move()).code, await waiting(), await everything()], [0, 0, []]);
+  await until("the clean-up of earlier uploads", async () => (await sql("SELECT count(*) FROM upload_reservations"))[0][0] === "0", 90);
   const all = await stored();
   check("nothing is there twice, and nothing unfinished is left", [all.files.length, all.unfinished], [Number((await sql("SELECT count(*) FROM uploads"))[0][0]), []]);
   const forgotten = await add("lost for ever.bin", random(10));
