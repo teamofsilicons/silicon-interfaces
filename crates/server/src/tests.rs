@@ -107,6 +107,7 @@ pub(crate) async fn app(db: PgPool, origin: &str) -> App {
         health: Default::default(),
         db,
         accounts: AccountsClient::new(origin).unwrap(),
+        keys: Default::default(),
         http: reqwest::Client::new(),
         config: Arc::new(Config {
             organizations_url: None,

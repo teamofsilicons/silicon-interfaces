@@ -13,7 +13,7 @@ use axum::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use silicon_accounts_client::{AccountsClient, VerifyOptions, verify_access_token};
+use silicon_accounts_client::AccountsClient;
 use silicon_interfaces_client::endpoints;
 use silicon_interfaces_core::*;
 use silicon_publishing_policy::{Permission, ResourceKind, ResourcePolicy};
@@ -29,6 +29,7 @@ mod files;
 mod health;
 #[cfg(test)]
 mod health_tests;
+mod keys;
 mod links;
 #[cfg(test)]
 mod links_tests;
@@ -49,6 +50,7 @@ mod uploads_tests;
 struct App {
     db: PgPool,
     accounts: AccountsClient,
+    keys: Arc<keys::Keys>,
     http: reqwest::Client,
     config: Arc<Config>,
     cipher: Arc<Aes256Gcm>,
@@ -164,29 +166,30 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 async fn actor(app: &App, headers: &HeaderMap) -> Result<Account> {
     let token = bearer(headers)
         .ok_or_else(|| Error::new(401, "unauthenticated", "Sign in to manage interfaces."))?;
-    let jwks = app.accounts.jwks().await.map_err(sdk_error)?;
-    let mut options = VerifyOptions::for_app("silicon-interfaces");
-    options.audiences.push("developer".into());
-    let claims = verify_access_token(&jwks, token, &options).map_err(|_| {
-        Error::new(
-            401,
-            "invalid_token",
-            "This interface management session is invalid or expired.",
-        )
-    })?;
-    if claims.aud != ["developer"] && claims.aud != ["silicon-interfaces"] {
+    let claims = app.keys.claims(&app.accounts, token).await?;
+    let audience = if claims.aud == ["developer"] {
+        "developer"
+    } else {
+        "silicon-interfaces"
+    };
+    if claims.aud != [audience] {
         return Err(Error::new(
             401,
             "token_wrong_audience",
             "Use a Developer or Interfaces session.",
         ));
     }
-    let info = app
-        .accounts
-        .as_app("silicon-interfaces", "")
-        .userinfo(token)
-        .await
-        .map_err(sdk_error)?;
+    // Both are asked on every request, so that lost access counts at once. They are asked at the
+    // same time, because neither needs the other's answer.
+    let accounts = app.accounts.as_app("silicon-interfaces", "");
+    let account = async { accounts.userinfo(token).await.map_err(sdk_error) };
+    let publishing = async {
+        let Some(base) = &app.config.organizations_url else {
+            return Ok(Err("Organizations is not configured.".into()));
+        };
+        Ok::<_, Error>(silicon_publishing_policy::fetch(base, audience, token, &claims.sub).await)
+    };
+    let (info, publishing) = tokio::try_join!(account, publishing)?;
     let a = info.account;
     if a.uuid != claims.sub {
         return Err(Error::new(
@@ -195,36 +198,14 @@ async fn actor(app: &App, headers: &HeaderMap) -> Result<Account> {
             "Account identity did not match the session.",
         ));
     }
-    let (publishing, publishing_error) = match &app.config.organizations_url {
-        Some(base) => match silicon_publishing_policy::fetch(
-            base,
-            if claims.aud == ["developer"] {
-                "developer"
-            } else {
-                "silicon-interfaces"
-            },
-            token,
-            &a.uuid,
-        )
-        .await
-        {
-            Ok(context) => (context, None),
-            Err(message) => (Default::default(), Some(message)),
-        },
-        None => (
-            Default::default(),
-            Some("Organizations is not configured.".into()),
-        ),
+    let (publishing, publishing_error) = match publishing {
+        Ok(context) => (context, None),
+        Err(message) => (Default::default(), Some(message)),
     };
     Ok(Account {
         publishing,
         publishing_error,
-        app_audience: if claims.aud == ["developer"] {
-            "developer"
-        } else {
-            "silicon-interfaces"
-        }
-        .into(),
+        app_audience: audience.into(),
         uuid: a.uuid,
         id: a.id,
         display_name: a.display_name,
@@ -480,6 +461,7 @@ async fn serve() -> anyhow::Result<()> {
     let app = App {
         db,
         accounts: AccountsClient::new(&accounts_url)?,
+        keys: Default::default(),
         http: reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(20))
             .build()?,
