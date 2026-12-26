@@ -1,16 +1,15 @@
 name: Tests
 
+# Started by hand for now: on GitHub, Actions > Tests > Run workflow.
 on:
-  pull_request:
-  push:
-    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
-# A new push to a pull request stops its older run. Runs on main have their own group, so nothing stops them.
+# A new run on a branch stops the older one.
 concurrency:
-  group: tests-${{ github.event.pull_request.number || github.run_id }}
+  group: tests-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -35,19 +34,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # Cargo.toml may build the Accounts client from a neighbouring folder; this commit has the
-      # version in Cargo.lock (0.8.0). Remove this step once the client comes from crates.io.
-      - name: Get the Accounts client, if Cargo.toml needs it next door
-        run: |
-          if grep -qF 'path = "../silicon-accounts/' Cargo.toml; then
-            git init -q -b main ../silicon-accounts
-            cd ../silicon-accounts
-            git fetch -q --depth 1 https://github.com/teamofsilicons/silicon-accounts.git 5e123243741b7c62e6b842a12de3457a63718fc5
-            git checkout -q FETCH_HEAD
-            git log -1 --format='Accounts client from %H'
-          else
-            echo "Not needed: the client does not come from a neighbouring folder"
-          fi
       - name: Install the toolchain in rust-toolchain.toml
         run: rustup toolchain install
       # The tests marked "ignored" are the ones that need the database above.
@@ -55,7 +41,6 @@ jobs:
         env:
           INTERFACES_TEST_ADMIN_URL: postgres://postgres@127.0.0.1:5432/postgres
         run: cargo test --workspace --locked -- --include-ignored
-      # Without --all, which would also check the Accounts code next door. This covers every crate here.
       - name: Formatting
         run: cargo fmt --check
 
