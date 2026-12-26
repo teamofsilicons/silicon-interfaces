@@ -106,7 +106,8 @@ await part("Creating", async () => {
     check(`${what} is refused (${answer.status})`, [400, 422].includes(answer.status));
   }
   answers("a text instead of JSON", await call("POST", "/v1/interfaces", { as: "mira", raw: Buffer.from("hello"), headers: { "content-type": "text/plain" } }), 415);
-  answers("2 MB of JSON", await call("POST", "/v1/interfaces", { as: "mira", raw: (async function* () { yield '{"name":"'; await sleep(20_000); })(), headers: { "content-type": "application/json", "content-length": 2_000_000 } }), 413);
+  // The server counts what arrives, not what is announced. It says no after the first megabyte.
+  answers("2 MB of JSON", await call("POST", "/v1/interfaces", { as: "mira", raw: (async function* () { yield Buffer.alloc(1_200_000, " "); await sleep(20_000); })(), headers: { "content-type": "application/json", "content-length": 2_000_000 } }), 413);
   check("an address that doesn't exist, and a method that doesn't", [(await call("GET", "/v1/nothing")).status, (await call("PUT", "/v1/me")).status], [404, 405]);
   check("GET /v1/interfaces/availability: taken, free, bad", (await Promise.all(["first", "still-free", "NO"].map((id) => call("GET", `/v1/interfaces/availability/${id}`)))).map((a) => a.body.available), [false, true, false]);
 });
