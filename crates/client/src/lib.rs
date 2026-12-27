@@ -6,7 +6,7 @@ pub struct Client {
     base: String,
 }
 
-/// A file for `POST /v1/interfaces/{id}/uploads?category=image|release`.
+/// A file for `POST /interfaces/{id}/uploads?category=image|release`.
 pub struct Upload {
     pub filename: String,
     pub content_type: String,
@@ -69,7 +69,7 @@ impl Client {
         answer(response).await
     }
     fn url(&self, path: &str) -> String {
-        format!("{}/v1/{}", self.base, path.trim_start_matches('/'))
+        format!("{}/{}", self.base, path.trim_start_matches('/'))
     }
     async fn send(
         &self,

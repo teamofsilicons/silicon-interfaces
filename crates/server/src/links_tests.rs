@@ -54,8 +54,8 @@ async fn only_links_that_start_with_an_old_address_change() {
     let mut app = app(db, "https://backend.accounts.example.com/").await;
     Arc::get_mut(&mut app.config).unwrap().public_url = "https://files.example.com/".into();
     let new = [
-        "https://files.example.com/v1/",
-        "https://backend.accounts.example.com/v1/photos/",
+        "https://files.example.com/",
+        "https://backend.accounts.example.com/photos/",
     ];
     let current = |v: Value| app.config.current_links(v);
     assert_eq!(current(listing("a", "a", OLD)), listing("a", "a", new));
@@ -102,8 +102,8 @@ async fn saved_rows_with_old_links_are_shown_with_new_ones_and_never_rewritten()
     let key = signin::key();
     let (mut app, origin, accounts) = signin::accounts(&key, stand_in.db.clone()).await;
     Arc::get_mut(&mut app.config).unwrap().public_url = BACKEND.into();
-    let photos = format!("{origin}/v1/photos/");
-    let new = [&*format!("{BACKEND}/v1/"), &photos];
+    let photos = format!("{origin}/photos/");
+    let new = [&*format!("{BACKEND}/"), &photos];
     let me = signin::UUID;
 
     let mut deleted = listing("deleted", me, OLD);
@@ -197,26 +197,26 @@ async fn saved_rows_with_old_links_are_shown_with_new_ones_and_never_rewritten()
         .interface(listing("listed", me, new))
         .unwrap()
         .public_view_filtered(true);
-    let public = reqwest::get(format!("{site}/v1/interfaces/listed"));
+    let public = reqwest::get(format!("{site}/interfaces/listed"));
     let public: Value = public.await.unwrap().json().await.unwrap();
     assert_eq!(public["interface"], wanted);
-    let public = reqwest::get(format!("{site}/v1/interfaces")).await.unwrap();
+    let public = reqwest::get(format!("{site}/interfaces")).await.unwrap();
     let public: Value = public.json().await.unwrap();
     assert_eq!(public["interfaces"], json!([wanted]));
     for (upload, status) in [(1, 200), (2, 200), (9, 401)] {
         let upload = Uuid::from_u128(upload);
-        let url = format!("{site}/v1/interfaces/listed/uploads/{upload}");
+        let url = format!("{site}/interfaces/listed/uploads/{upload}");
         assert_eq!(reqwest::get(url).await.unwrap().status(), status);
     }
     // The creator, too: the listing itself, invited people, known people and saved answers.
-    let mine = get("/v1/interfaces/listed").await["interface"].clone();
+    let mine = get("/interfaces/listed").await["interface"].clone();
     let whole = serde_json::to_value(app.config.interface(listing("listed", me, new)).unwrap());
     for (field, value) in whole.unwrap().as_object().unwrap() {
         assert_eq!(&mine[field], value, "{field}");
     }
-    let all = get("/v1/interfaces?mine=true").await;
+    let all = get("/interfaces?mine=true").await;
     assert_eq!(all["interfaces"][0]["logo_url"], mine["logo_url"]);
-    let invites = get("/v1/interfaces/listed/invites").await;
+    let invites = get("/interfaces/listed/invites").await;
     let photos: Vec<&Value> = invites["invites"].as_array().unwrap().iter().collect();
     assert!(photos.iter().any(|i| i["target"] == person("erin", new)));
     assert!(
@@ -224,7 +224,7 @@ async fn saved_rows_with_old_links_are_shown_with_new_ones_and_never_rewritten()
             .iter()
             .any(|i| i["target"] == json!({"id":"org:example"}))
     );
-    let people = get("/v1/people").await;
+    let people = get("/people").await;
     assert!(
         people["items"]
             .as_array()
@@ -234,21 +234,21 @@ async fn saved_rows_with_old_links_are_shown_with_new_ones_and_never_rewritten()
     );
     let again = request(
         reqwest::Method::POST,
-        "/v1/interfaces/listed/invites",
+        "/interfaces/listed/invites",
         Some("invited"),
         Some(body),
     );
     assert_eq!(again.await, invited(new));
     let again = request(
         reqwest::Method::PATCH,
-        "/v1/interfaces/listed",
+        "/interfaces/listed",
         Some("saved"),
         Some(json!({"name":"x","revision":0})),
     );
     assert_eq!(again.await, answer(new));
     let again = request(
         reqwest::Method::POST,
-        "/v1/interfaces/listed/resume",
+        "/interfaces/listed/resume",
         Some("resumed"),
         None,
     );
@@ -282,12 +282,12 @@ async fn a_known_creator_is_shown_with_a_new_photo_link() {
     let routes = collaborators::routes().with_state(app.clone());
     let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     let token = signin::sign(&key, &signin::session("developer"));
-    let people = app.http.get(format!("{site}/v1/people")).bearer_auth(token);
+    let people = app.http.get(format!("{site}/people")).bearer_auth(token);
     let people: Value = people.send().await.unwrap().json().await.unwrap();
     assert_eq!(people["items"][0]["uuid"], "frank");
     assert_eq!(
         people["items"][0]["pfp_url"],
-        format!("{origin}/v1/photos/a.png")
+        format!("{origin}/photos/a.png")
     );
     server.abort();
     let _ = server.await;
@@ -319,8 +319,8 @@ async fn a_waiting_save_reaches_accounts_as_it_was_saved_and_is_shown_with_new_l
     assert!(first["logo_url"].as_str().unwrap().starts_with(OLD[0]));
     *mock.last_sync.lock().await = Value::Null;
 
-    let photos = format!("{}/v1/photos/", app.config.accounts_url);
-    let new = [&*format!("{BACKEND}/v1/"), &photos];
+    let photos = format!("{}/photos/", app.config.accounts_url);
+    let new = [&*format!("{BACKEND}/"), &photos];
     let wanted: Interface = serde_json::from_value(listing("listed", &creator.uuid, new)).unwrap();
     let wanted = serde_json::to_value(wanted).unwrap();
     let finished = registry::resume_operation(&app, &creator, "listed", "resume-key")

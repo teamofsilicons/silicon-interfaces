@@ -14,13 +14,13 @@ const routes = source.split(/\.route\(/).slice(1).flatMap((text) => {
 const pattern = (path) => new RegExp(`^${path.replace(/\{[^}]*\}/g, "[^/]+")}$`);
 
 // ---- shortcuts ---------------------------------------------------------------------------------
-const make = (id, more = {}) => call("POST", "/v1/interfaces", { as: "mira", ...more, body: { interface_id: id, name: `Interface ${id}`, app_ids: ["briefcase", "dm"], ...more.body } });
-const to = (method, id, rest = "") => (as, body, more) => call(method, `/v1/interfaces/${id}${rest}`, { as, body, ...more });
-const show = async (id, as = "mira") => (await call("GET", `/v1/interfaces/${id}`, { as })).body.interface;
+const make = (id, more = {}) => call("POST", "/interfaces", { as: "mira", ...more, body: { interface_id: id, name: `Interface ${id}`, app_ids: ["briefcase", "dm"], ...more.body } });
+const to = (method, id, rest = "") => (as, body, more) => call(method, `/interfaces/${id}${rest}`, { as, body, ...more });
+const show = async (id, as = "mira") => (await call("GET", `/interfaces/${id}`, { as })).body.interface;
 const revision = async (id, as) => (await show(id, as))?.revision;
 /** A change with the current revision, by its owner. */
-const change = async (method, id, rest, body = {}, as = "mira", more) => call(method, `/v1/interfaces/${id}${rest}`, { as, body: { revision: await revision(id, as), ...body }, ...more });
-const invite = async (id, target, as = "mira") => (await call("POST", `/v1/interfaces/${id}/invites`, { as, body: { target } })).body.invite?.id;
+const change = async (method, id, rest, body = {}, as = "mira", more) => call(method, `/interfaces/${id}${rest}`, { as, body: { revision: await revision(id, as), ...body }, ...more });
+const invite = async (id, target, as = "mira") => (await call("POST", `/interfaces/${id}/invites`, { as, body: { target } })).body.invite?.id;
 const listing = { description: "A made-up tool", logo_url: "https://pictures.example.com/logo.png", platforms: ["web"], website_url: "https://tool.example.com" };
 const published = async (id) => { await make(id); await change("PATCH", id, "", listing); return change("POST", id, "/publish"); };
 const ids = (answer) => answer.body.interfaces?.map((i) => i.interface_id);
@@ -57,7 +57,7 @@ await part("Health", async () => {
   for (const path of ["/healthz", "/readyz", "/health/ready"]) answers(`GET ${path}`, await call("GET", path), 200);
   await withFaults([{ path: ".", mode: "down" }], async () => {
     answers("Accounts and Organizations are down: /readyz stays good", await call("GET", "/readyz"), 200);
-    answers("... and so does the public catalog", await call("GET", "/v1/interfaces"), 200);
+    answers("... and so does the public catalog", await call("GET", "/interfaces"), 200);
   });
   await host("freeze postgres");
   await sleep(1500); // the server remembers the last answer for a second
@@ -74,15 +74,15 @@ await part("Health", async () => {
 
 await part("Who is signed in", async () => {
   for (const aud of ["silicon-interfaces", "developer"]) {
-    const me = await call("GET", "/v1/me", { as: { token: await token("mira", "good", aud) } });
+    const me = await call("GET", "/me", { as: { token: await token("mira", "good", aud) } });
     check(`a session of ${aud}`, [me.status, me.body.account?.id, me.body.eligibility, me.body.invites], [200, "c:mira", { verified: false, trusted: false }, []]);
   }
-  for (const kind of ["expired", "wrong-app", "two-apps", "other-issuer", "id-token", "forged", "unsigned"]) answers(`a token that is ${kind}`, await call("GET", "/v1/me", { as: { token: await token("mira", kind) } }), 401);
-  answers("a good token of somebody who signed out", await call("GET", "/v1/me", { as: "gone" }), 401);
-  for (const odd of ["", "x", "a.b.c", "é", "x".repeat(6000)]) answers(`"${odd.slice(0, 9)}" instead of a token`, await call("GET", "/v1/me", { headers: { authorization: Buffer.from(`Bearer ${odd}`).toString("latin1") } }), 401);
-  const orgs = await call("GET", "/v1/organizations", { as: "lena" });
-  check("GET /v1/organizations", [orgs.status, orgs.body.organizations?.map((o) => [o.org_id, o.admin])], [200, [["northwind", true]]]);
-  check("... of somebody without one", (await call("GET", "/v1/organizations", { as: "helper" })).body.organizations, []);
+  for (const kind of ["expired", "wrong-app", "two-apps", "other-issuer", "id-token", "forged", "unsigned"]) answers(`a token that is ${kind}`, await call("GET", "/me", { as: { token: await token("mira", kind) } }), 401);
+  answers("a good token of somebody who signed out", await call("GET", "/me", { as: "gone" }), 401);
+  for (const odd of ["", "x", "a.b.c", "é", "x".repeat(6000)]) answers(`"${odd.slice(0, 9)}" instead of a token`, await call("GET", "/me", { headers: { authorization: Buffer.from(`Bearer ${odd}`).toString("latin1") } }), 401);
+  const orgs = await call("GET", "/organizations", { as: "lena" });
+  check("GET /organizations", [orgs.status, orgs.body.organizations?.map((o) => [o.org_id, o.admin])], [200, [["northwind", true]]]);
+  check("... of somebody without one", (await call("GET", "/organizations", { as: "helper" })).body.organizations, []);
 });
 
 await part("Creating", async () => {
@@ -102,25 +102,25 @@ await part("Creating", async () => {
   check("none of these left something behind", await sql("SELECT count(*) FROM interfaces WHERE interface_id='wrong'"), [["0"]]);
   check("somebody verified may", (await make("verified", { as: "vera", body: { kind: "verified" } })).body.interface?.kind, "verified");
   for (const [what, raw] of [["broken JSON", "{"], ["a list instead of an object", "[]"], ["nothing", ""]]) {
-    const answer = await call("POST", "/v1/interfaces", { as: "mira", raw: Buffer.from(raw), headers: { "content-type": "application/json" } });
+    const answer = await call("POST", "/interfaces", { as: "mira", raw: Buffer.from(raw), headers: { "content-type": "application/json" } });
     check(`${what} is refused (${answer.status})`, [400, 422].includes(answer.status));
   }
-  answers("a text instead of JSON", await call("POST", "/v1/interfaces", { as: "mira", raw: Buffer.from("hello"), headers: { "content-type": "text/plain" } }), 415);
+  answers("a text instead of JSON", await call("POST", "/interfaces", { as: "mira", raw: Buffer.from("hello"), headers: { "content-type": "text/plain" } }), 415);
   // The server counts what arrives, not what is announced. It says no after the first megabyte.
-  answers("2 MB of JSON", await call("POST", "/v1/interfaces", { as: "mira", raw: (async function* () { yield Buffer.alloc(1_200_000, " "); await sleep(20_000); })(), headers: { "content-type": "application/json", "content-length": 2_000_000 } }), 413);
-  check("an address that doesn't exist, and a method that doesn't", [(await call("GET", "/v1/nothing")).status, (await call("PUT", "/v1/me")).status], [404, 405]);
-  check("GET /v1/interfaces/availability: taken, free, bad", (await Promise.all(["first", "still-free", "NO"].map((id) => call("GET", `/v1/interfaces/availability/${id}`)))).map((a) => a.body.available), [false, true, false]);
+  answers("2 MB of JSON", await call("POST", "/interfaces", { as: "mira", raw: (async function* () { yield Buffer.alloc(1_200_000, " "); await sleep(20_000); })(), headers: { "content-type": "application/json", "content-length": 2_000_000 } }), 413);
+  check("an address that doesn't exist, and a method that doesn't", [(await call("GET", "/nothing")).status, (await call("PUT", "/me")).status], [404, 405]);
+  check("GET /interfaces/availability: taken, free, bad", (await Promise.all(["first", "still-free", "NO"].map((id) => call("GET", `/interfaces/availability/${id}`)))).map((a) => a.body.available), [false, true, false]);
 });
 
 await part("Reading", async () => {
   check("the owner sees everything", (({ permissions, app_ids, pending_operation }) => ({ permissions, app_ids, pending_operation }))(await show("first")), { permissions: { read: true, edit: true, publish: true, manage: true }, app_ids: ["briefcase", "dm"], pending_operation: null });
-  for (const [who, as] of [["a stranger", "yuki"], ["somebody who isn't signed in", undefined]]) answers(`${who} can't even see that a draft exists`, await call("GET", "/v1/interfaces/first", { as }), 404, "not_found");
-  check("... the answer is the same as for one that doesn't exist", (await call("GET", "/v1/interfaces/first", { as: "yuki" })).body, (await call("GET", "/v1/interfaces/never-made", { as: "yuki" })).body);
-  check("one's own list", ids(await call("GET", "/v1/interfaces?mine=true", { as: "mira" })), ["first"]);
-  check("... is empty for a stranger", ids(await call("GET", "/v1/interfaces?mine=true", { as: "yuki" })), []);
-  answers("... and needs a sign-in", await call("GET", "/v1/interfaces?mine=true"), 401);
-  check("a draft isn't in the catalog", [ids(await call("GET", "/v1/interfaces?q=first")), ids(await call("GET", "/v1/interfaces?q=first", { as: "yuki" }))], [[], []]);
-  for (const q of ["limit=0", "limit=101", "limit=x", "offset=-1"]) answers(`the catalog with ${q}`, await call("GET", `/v1/interfaces?${q}`), 422);
+  for (const [who, as] of [["a stranger", "yuki"], ["somebody who isn't signed in", undefined]]) answers(`${who} can't even see that a draft exists`, await call("GET", "/interfaces/first", { as }), 404, "not_found");
+  check("... the answer is the same as for one that doesn't exist", (await call("GET", "/interfaces/first", { as: "yuki" })).body, (await call("GET", "/interfaces/never-made", { as: "yuki" })).body);
+  check("one's own list", ids(await call("GET", "/interfaces?mine=true", { as: "mira" })), ["first"]);
+  check("... is empty for a stranger", ids(await call("GET", "/interfaces?mine=true", { as: "yuki" })), []);
+  answers("... and needs a sign-in", await call("GET", "/interfaces?mine=true"), 401);
+  check("a draft isn't in the catalog", [ids(await call("GET", "/interfaces?q=first")), ids(await call("GET", "/interfaces?q=first", { as: "yuki" }))], [[], []]);
+  for (const q of ["limit=0", "limit=101", "limit=x", "offset=-1"]) answers(`the catalog with ${q}`, await call("GET", `/interfaces?${q}`), 422);
 });
 
 await part("Changing", async () => {
@@ -146,7 +146,7 @@ await part("Changing", async () => {
 });
 
 await part("The secret", async () => {
-  const [path, key] = ["/v1/interfaces/first/rotate-secret", newKey()];
+  const [path, key] = ["/interfaces/first/rotate-secret", newKey()];
   const body = { revision: await revision("first") };
   const turned = await call("POST", path, { as: "mira", body, key });
   check("a new one", [turned.status, /^sif_secret_/.test(turned.body.interface_secret)], [200, true]);
@@ -154,44 +154,44 @@ await part("The secret", async () => {
   answers("an old revision", await call("POST", path, { as: "mira", body }), 409);
   answers("a stranger", await call("POST", path, { as: "yuki", body }), 403);
   answers("a stranger with the owner's key", await call("POST", path, { as: "yuki", body, key }), 403);
-  const everywhere = await Promise.all(["", "/history", "/requests", "/readiness", "/uploads", "/invites"].map((rest) => call("GET", `/v1/interfaces/first${rest}`, { as: "mira" })));
-  check("nothing else ever shows it", JSON.stringify([...everywhere.map((a) => a.body), (await call("GET", "/v1/interfaces?mine=true", { as: "mira" })).body]).includes("sif_secret_"), false);
+  const everywhere = await Promise.all(["", "/history", "/requests", "/readiness", "/uploads", "/invites"].map((rest) => call("GET", `/interfaces/first${rest}`, { as: "mira" })));
+  check("nothing else ever shows it", JSON.stringify([...everywhere.map((a) => a.body), (await call("GET", "/interfaces?mine=true", { as: "mira" })).body]).includes("sif_secret_"), false);
   check("... and the database doesn't hold it readably", await sql("SELECT count(*) FROM operations WHERE operations::text LIKE '%sif_secret_%'"), [["0"]]);
 });
 
 await part("Publishing", async () => {
   await make("shop");
-  const ready = await call("GET", "/v1/interfaces/shop/readiness", { as: "mira" });
+  const ready = await call("GET", "/interfaces/shop/readiness", { as: "mira" });
   check("what is missing", [ready.status, ready.body.ready, ready.body.missing?.length], [200, false, 3]);
   answers("too early", await change("POST", "shop", "/publish"), 422);
   await change("PATCH", "shop", "", listing);
-  check("nothing is missing", (await call("GET", "/v1/interfaces/shop/readiness", { as: "mira" })).body, { ready: true, missing: [] });
-  answers("a stranger can't publish it", await call("POST", "/v1/interfaces/shop/publish", { as: "yuki", body: { revision: 2 } }), 403);
+  check("nothing is missing", (await call("GET", "/interfaces/shop/readiness", { as: "mira" })).body, { ready: true, missing: [] });
+  answers("a stranger can't publish it", await call("POST", "/interfaces/shop/publish", { as: "yuki", body: { revision: 2 } }), 403);
   const key = newKey();
   const body = { revision: 2 };
-  const done = await call("POST", "/v1/interfaces/shop/publish", { as: "mira", body, key });
+  const done = await call("POST", "/interfaces/shop/publish", { as: "mira", body, key });
   check("published", [done.status, done.body.interface?.published], [200, true]);
-  check("the same with the same key", (await call("POST", "/v1/interfaces/shop/publish", { as: "mira", body, key })).body, done.body);
-  const seenBy = await call("GET", "/v1/interfaces/shop");
+  check("the same with the same key", (await call("POST", "/interfaces/shop/publish", { as: "mira", body, key })).body, done.body);
+  const seenBy = await call("GET", "/interfaces/shop");
   check("everybody sees it, but not its settings", [seenBy.status, seenBy.body.interface?.name, ["app_ids", "kind", "redirect_uris", "allowed_origins", "signin_config", "revision"].filter((k) => k in (seenBy.body.interface ?? {}))], [200, "Interface shop", []]);
-  check("the catalog has it, also for people who are signed in", [ids(await call("GET", "/v1/interfaces?q=SHOP")), ids(await call("GET", "/v1/interfaces?q=shop", { as: "yuki" }))], [["shop"], ["shop"]]);
-  check("% and _ in a search are plain letters", ids(await call("GET", "/v1/interfaces?q=%25")), []);
+  check("the catalog has it, also for people who are signed in", [ids(await call("GET", "/interfaces?q=SHOP")), ids(await call("GET", "/interfaces?q=shop", { as: "yuki" }))], [["shop"], ["shop"]]);
+  check("% and _ in a search are plain letters", ids(await call("GET", "/interfaces?q=%25")), []);
   await published("shop-two");
-  const page = await call("GET", "/v1/interfaces?limit=1&offset=1");
+  const page = await call("GET", "/interfaces?limit=1&offset=1");
   check("the second page", [ids(page), page.body.pagination], [["shop"], { limit: 1, offset: 1, has_more: false }]);
   answers("taking away what a published one needs", await change("PATCH", "shop", "", { description: "" }), 422);
   answers("private: nobody else sees it", await change("PATCH", "shop", "", { visibility: "private" }), 200);
-  check("... neither a visitor nor a stranger", [(await call("GET", "/v1/interfaces/shop")).status, (await call("GET", "/v1/interfaces/shop", { as: "yuki" })).status, ids(await call("GET", "/v1/interfaces?q=shop", { as: "yuki" }))], [404, 404, ["shop-two"]]);
+  check("... neither a visitor nor a stranger", [(await call("GET", "/interfaces/shop")).status, (await call("GET", "/interfaces/shop", { as: "yuki" })).status, ids(await call("GET", "/interfaces?q=shop", { as: "yuki" }))], [404, 404, ["shop-two"]]);
   await change("PATCH", "shop", "", { visibility: "public" });
-  answers("a stranger can't hide it", await call("POST", "/v1/interfaces/shop/unpublish", { as: "yuki", body: { revision: 5 } }), 403);
-  answers("an old revision", await call("POST", "/v1/interfaces/shop/unpublish", { as: "mira", body: { revision: 1 } }), 409);
+  answers("a stranger can't hide it", await call("POST", "/interfaces/shop/unpublish", { as: "yuki", body: { revision: 5 } }), 403);
+  answers("an old revision", await call("POST", "/interfaces/shop/unpublish", { as: "mira", body: { revision: 1 } }), 409);
   answers("hidden", await change("POST", "shop", "/unpublish"), 200);
-  answers("... and gone for visitors", await call("GET", "/v1/interfaces/shop"), 404);
+  answers("... and gone for visitors", await call("GET", "/interfaces/shop"), 404);
 });
 
 await part("Inviting", async () => {
   await make("team");
-  const path = "/v1/interfaces/team/invites";
+  const path = "/interfaces/team/invites";
   const send = (target, more) => call("POST", path, { as: "mira", body: { target }, ...more });
   const key = newKey();
   const pair = await Promise.all([0, 1].map((copy) => send("c:tomas", { key, copy })));
@@ -206,31 +206,31 @@ await part("Inviting", async () => {
   answers("a stranger can't invite", await send("si:helper", { as: "yuki" }), 403);
   answers("a stranger can't see who is invited", await call("GET", path, { as: "yuki" }), 403);
   check("the list", (await call("GET", path, { as: "mira" })).body.invites?.map((i) => [i.id, i.target.id, i.status]), [[id, "c:tomas", "pending"]]);
-  check("the invited person sees it", (await call("GET", "/v1/me", { as: "tomas" })).body.invites?.map((i) => [i.id, i.interface_name]), [[id, "Interface team"]]);
-  answers("... but not the draft yet", await call("GET", "/v1/interfaces/team", { as: "tomas" }), 404);
+  check("the invited person sees it", (await call("GET", "/me", { as: "tomas" })).body.invites?.map((i) => [i.id, i.interface_name]), [[id, "Interface team"]]);
+  answers("... but not the draft yet", await call("GET", "/interfaces/team", { as: "tomas" }), 404);
   for (const answer of ["accept", "decline"]) {
-    answers(`somebody else can't ${answer} it`, await call("POST", `/v1/invites/${id}/${answer}`, { as: "yuki", body: {} }), 403);
-    answers(`... nor without a sign-in`, await call("POST", `/v1/invites/${id}/${answer}`, { body: {} }), 401);
-    for (const bad of ["00000000-0000-4000-8000-999999999999", "x"]) answers(`${answer} an invitation that doesn't exist`, await call("POST", `/v1/invites/${bad}/${answer}`, { as: "tomas", body: {} }), 404);
+    answers(`somebody else can't ${answer} it`, await call("POST", `/invites/${id}/${answer}`, { as: "yuki", body: {} }), 403);
+    answers(`... nor without a sign-in`, await call("POST", `/invites/${id}/${answer}`, { body: {} }), 401);
+    for (const bad of ["00000000-0000-4000-8000-999999999999", "x"]) answers(`${answer} an invitation that doesn't exist`, await call("POST", `/invites/${bad}/${answer}`, { as: "tomas", body: {} }), 404);
   }
   const no = newKey();
-  const decline = () => call("POST", `/v1/invites/${id}/decline`, { as: "tomas", body: {}, key: no });
+  const decline = () => call("POST", `/invites/${id}/decline`, { as: "tomas", body: {}, key: no });
   check("declining", (await decline()).body, { declined: true });
-  check("the old invitation's key doesn't invite again", [(await send("c:tomas", { key })).body, (await call("GET", "/v1/me", { as: "tomas" })).body.invites], [pair[0].body, []]);
-  answers("a declined one can't be accepted", await call("POST", `/v1/invites/${id}/accept`, { as: "tomas", body: {} }), 409);
+  check("the old invitation's key doesn't invite again", [(await send("c:tomas", { key })).body, (await call("GET", "/me", { as: "tomas" })).body.invites], [pair[0].body, []]);
+  answers("a declined one can't be accepted", await call("POST", `/invites/${id}/accept`, { as: "tomas", body: {} }), 409);
   const second = await invite("team", "c:tomas");
   const yes = newKey();
-  const accept = () => call("POST", `/v1/invites/${second}/accept`, { as: "tomas", body: {}, key: yes });
+  const accept = () => call("POST", `/invites/${second}/accept`, { as: "tomas", body: {}, key: yes });
   check("invited again and accepted", (await accept()).body, { accepted: true });
   check("the old decline, repeated, changes nothing", [(await decline()).status, (await show("team")).creators.length], [404, 2]);
   answers("the new creator can change it", await change("PATCH", "team", "", { name: "Ours" }, "tomas"), 200);
-  check("people one invited, most used first", (await call("GET", "/v1/people", { as: "mira" })).body.items?.map((p) => [p.id, p.sent, p.received]), [["c:tomas", 2, 0]]);
-  answers("leaving with an old revision", await call("POST", "/v1/interfaces/team/leave", { as: "tomas", body: { revision: 1 } }), 409);
-  answers("a stranger can't leave", await call("POST", "/v1/interfaces/team/leave", { as: "yuki", body: { revision: 1 } }), 403);
+  check("people one invited, most used first", (await call("GET", "/people", { as: "mira" })).body.items?.map((p) => [p.id, p.sent, p.received]), [["c:tomas", 2, 0]]);
+  answers("leaving with an old revision", await call("POST", "/interfaces/team/leave", { as: "tomas", body: { revision: 1 } }), 409);
+  answers("a stranger can't leave", await call("POST", "/interfaces/team/leave", { as: "yuki", body: { revision: 1 } }), 403);
   const [bye, leave] = [newKey(), { revision: await revision("team") }];
-  check("leaving, twice with the same key", (await Promise.all([1, 2].map(() => call("POST", "/v1/interfaces/team/leave", { as: "tomas", body: leave, key: bye })))).map((a) => a.body), Array(2).fill({ left: true }));
+  check("leaving, twice with the same key", (await Promise.all([1, 2].map(() => call("POST", "/interfaces/team/leave", { as: "tomas", body: leave, key: bye })))).map((a) => a.body), Array(2).fill({ left: true }));
   check("the old acceptance, repeated, doesn't bring them back", [(await accept()).status, (await show("team")).creators.length], [200, 1]);
-  answers("who left can't change it", await call("PATCH", "/v1/interfaces/team", { as: "tomas", body: { revision: 5, name: "x" } }), 403);
+  answers("who left can't change it", await call("PATCH", "/interfaces/team", { as: "tomas", body: { revision: 5, name: "x" } }), 403);
   answers("the last creator can't leave", await change("POST", "team", "/leave"), 409);
 });
 
@@ -240,7 +240,7 @@ await part("Files", async () => {
   const send = (bytes, more) => upload("files", bytes, { as: "mira", ...more });
   const image = await send(picture, { name: "logo.png", type: "image/png", category: "image" });
   check("a picture", [image.status, (({ filename, content_type, size, sha256: sum, category }) => [filename, content_type, size, sum, category])(image.body.upload ?? {})], [200, ["logo.png", "image/png", picture.length, sha256(picture), "image"]]);
-  check("its address is the server's public one", image.body.upload?.url.startsWith("https://interfaces.example.com/v1/interfaces/files/uploads/"));
+  check("its address is the server's public one", image.body.upload?.url.startsWith("https://interfaces.example.com/interfaces/files/uploads/"));
   const [program, key, oddName] = [random(1_000_001), newKey(), "Größe 100% + ünï 🤖.zip"];
   const file = await send(program, { name: oddName, key });
   check("a file with an odd name", [file.status, file.body.upload?.filename], [200, oddName]);
@@ -262,7 +262,7 @@ await part("Files", async () => {
   answers("... nor to an interface that doesn't exist", await upload("never-made", picture, { as: "mira" }), 404);
 
   const [logo, zip] = [pathOf(image.body.upload.url), pathOf(file.body.upload.url)];
-  const list = "/v1/interfaces/files/uploads";
+  const list = "/interfaces/files/uploads";
   check("the list of files", (await call("GET", list, { as: "mira" })).body.uploads?.length, 4);
   answers("... is not for strangers", await call("GET", list, { as: "yuki" }), 403);
   const got = await call("GET", zip, { as: "mira" });
@@ -281,7 +281,7 @@ await part("Files", async () => {
   const release = (body, as) => change("POST", "files", "/releases", { version: "1.0.0", notes: "First", assets: [{ platform: "macos", upload_id: file.body.upload.id }], ...body }, as);
   const badOnes = { "a bad version": { version: "1 0" }, "no files": { assets: [] }, "a release for the web": { assets: [{ platform: "web", upload_id: file.body.upload.id }] }, "a file that isn't there": { assets: [{ platform: "macos", upload_id: "00000000-0000-4000-8000-999999999999" }] }, "a picture as a program": { assets: [{ platform: "macos", upload_id: image.body.upload.id }] }, "notes that are too long": { notes: "n".repeat(20_001) } };
   for (const [what, body] of Object.entries(badOnes)) answers(what, await release(body), 422);
-  answers("a stranger can't release", await call("POST", "/v1/interfaces/files/releases", { as: "yuki", body: { revision: 4, version: "9", assets: [] } }), 403);
+  answers("a stranger can't release", await call("POST", "/interfaces/files/releases", { as: "yuki", body: { revision: 4, version: "9", assets: [] } }), 403);
   const out = await release();
   check("a release", [out.status, out.body.interface?.releases.map((r) => [r.version, r.assets[0].filename, r.assets[0].sha256])], [200, [["1.0.0", oddName, sha256(program)]]]);
   answers("the same version again", await release(), 409);
@@ -306,7 +306,7 @@ await part("Files", async () => {
 await part("Deleting and restoring", async () => {
   await published("old");
   const pending = await invite("old", "si:helper");
-  const remove = (body, as = "mira", more) => call("DELETE", "/v1/interfaces/old", { as, body, ...more });
+  const remove = (body, as = "mira", more) => call("DELETE", "/interfaces/old", { as, body, ...more });
   answers("without typing its ID", await remove({ revision: 3 }), 422);
   answers("a stranger", await remove({ revision: 3, interface_id: "old" }, "yuki"), 403);
   answers("an old revision", await remove({ revision: 1, interface_id: "old" }), 409);
@@ -314,23 +314,23 @@ await part("Deleting and restoring", async () => {
   const gone = await remove({ revision: 3, interface_id: "old" }, "mira", { key });
   answers("deleted", gone, 200);
   check("the same with the same key", (await remove({ revision: 3, interface_id: "old" }, "mira", { key })).body, gone.body);
-  check("nobody sees it any more, not even its owner", [(await call("GET", "/v1/interfaces/old")).status, (await call("GET", "/v1/interfaces/old", { as: "mira" })).status, ids(await call("GET", "/v1/interfaces?q=old"))], [404, 404, []]);
-  check("... but the list of deleted ones has it", (await call("GET", "/v1/interfaces?mine=true&deleted=true", { as: "mira" })).body.interfaces?.map((i) => [i.interface_id, i.restore_until - i.deleted_at]), [["old", 30 * 86400]]);
-  check("... only for its owner", ids(await call("GET", "/v1/interfaces?mine=true&deleted=true", { as: "yuki" })), []);
-  check("its open invitation is over", [(await call("GET", "/v1/me", { as: "helper" })).body.invites, (await call("POST", `/v1/invites/${pending}/accept`, { as: "helper", body: {} })).status], [[], 404]);
+  check("nobody sees it any more, not even its owner", [(await call("GET", "/interfaces/old")).status, (await call("GET", "/interfaces/old", { as: "mira" })).status, ids(await call("GET", "/interfaces?q=old"))], [404, 404, []]);
+  check("... but the list of deleted ones has it", (await call("GET", "/interfaces?mine=true&deleted=true", { as: "mira" })).body.interfaces?.map((i) => [i.interface_id, i.restore_until - i.deleted_at]), [["old", 30 * 86400]]);
+  check("... only for its owner", ids(await call("GET", "/interfaces?mine=true&deleted=true", { as: "yuki" })), []);
+  check("its open invitation is over", [(await call("GET", "/me", { as: "helper" })).body.invites, (await call("POST", `/invites/${pending}/accept`, { as: "helper", body: {} })).status], [[], 404]);
   answers("its ID stays taken", await make("old", { as: "yuki" }), 409);
-  answers("it can't be changed", await call("PATCH", "/v1/interfaces/old", { as: "mira", body: { revision: 4, name: "x" } }), 403);
-  const restore = (as, more) => call("POST", "/v1/interfaces/old/restore", { as, body: { revision: 4 }, ...more });
+  answers("it can't be changed", await call("PATCH", "/interfaces/old", { as: "mira", body: { revision: 4, name: "x" } }), 403);
+  const restore = (as, more) => call("POST", "/interfaces/old/restore", { as, body: { revision: 4 }, ...more });
   answers("a stranger can't restore it", await restore("yuki"), 403);
   await sql("UPDATE interfaces SET state=jsonb_set(state,'{deleted_at}',to_jsonb((state->>'deleted_at')::bigint-31*86400)) WHERE interface_id='old'");
   answers("after 31 days it is too late", await restore("mira"), 409);
   await sql("UPDATE interfaces SET state=jsonb_set(state,'{deleted_at}',to_jsonb((state->>'deleted_at')::bigint+31*86400)) WHERE interface_id='old'");
   answers("restored", await restore("mira"), 200);
-  answers("... twice doesn't work", await call("POST", "/v1/interfaces/old/restore", { as: "mira", body: { revision: 5 } }), 409);
-  answers("everybody sees it again", await call("GET", "/v1/interfaces/old"), 200);
-  const history = (await call("GET", "/v1/interfaces/old/history", { as: "mira" })).body.events?.map((e) => e.action);
+  answers("... twice doesn't work", await call("POST", "/interfaces/old/restore", { as: "mira", body: { revision: 5 } }), 409);
+  answers("everybody sees it again", await call("GET", "/interfaces/old"), 200);
+  const history = (await call("GET", "/interfaces/old/history", { as: "mira" })).body.events?.map((e) => e.action);
   check("the history tells it all, newest first", history, ["restore", "delete", "creator_invited", "publish", "update", "create"]);
-  answers("... but not to a stranger", await call("GET", "/v1/interfaces/old/history", { as: "yuki" }), 403);
+  answers("... but not to a stranger", await call("GET", "/interfaces/old/history", { as: "yuki" }), 403);
 });
 
 await part("Interfaces of an organization", async () => {
@@ -343,35 +343,35 @@ await part("Interfaces of an organization", async () => {
   answers("... but not publish it", await change("POST", "work", "/publish", {}, "omar"), 403);
   answers("... nor see a new secret", await change("POST", "work", "/rotate-secret", {}, "omar"), 403);
   answers("a lead can publish it", await lena("POST", "/publish"), 200);
-  check("a colleague sees it, others don't", [(await call("GET", "/v1/interfaces/work", { as: "nadia" })).status, (await call("GET", "/v1/interfaces/work", { as: "mira" })).status, (await call("GET", "/v1/interfaces/work")).status], [200, 404, 404]);
-  check("... and finds it by organization", ids(await call("GET", "/v1/interfaces?organization_id=northwind", { as: "nadia" })), ["work"]);
+  check("a colleague sees it, others don't", [(await call("GET", "/interfaces/work", { as: "nadia" })).status, (await call("GET", "/interfaces/work", { as: "mira" })).status, (await call("GET", "/interfaces/work")).status], [200, 404, 404]);
+  check("... and finds it by organization", ids(await call("GET", "/interfaces?organization_id=northwind", { as: "nadia" })), ["work"]);
 
   const nadia = (await control("people")).nadia.uuid;
   const access = (extra, audience = {}) => ({ access: { grants: [{ subject: { type: "account", id: nadia }, resources: [], permissions: ["read", "edit"] }, ...extra], audience: { mode: "restricted", include: [{ type: "team", id: "design" }], exclude: [], ...audience } } });
   answers("a member can't decide who may do what", await change("PUT", "work", "/organization-access", access([]), "omar"), 403);
-  answers("a stranger can't either", await call("PUT", "/v1/interfaces/work/organization-access", { as: "mira", body: { revision: 3, ...access([]) } }), 403);
+  answers("a stranger can't either", await call("PUT", "/interfaces/work/organization-access", { as: "mira", body: { revision: 3, ...access([]) } }), 403);
   answers("somebody who isn't in the organization can't get rights", await lena("PUT", "/organization-access", access([{ subject: { type: "account", id: "00000000-0000-4000-8000-000000000001" }, permissions: ["read"] }])), 422);
   answers("a right that doesn't exist", await lena("PUT", "/organization-access", access([{ subject: { type: "team", id: "design" }, permissions: ["fly"] }])), 422);
   answers("a personal interface has no such list", await change("PUT", "first", "/organization-access", access([])), 422);
   answers("a lead decides", await lena("PUT", "/organization-access", access([])), 200);
-  check("who now may see and change it", [(await show("work", "nadia"))?.permissions?.edit, (await call("GET", "/v1/interfaces/work", { as: "omar" })).status], [true, 200]);
+  check("who now may see and change it", [(await show("work", "nadia"))?.permissions?.edit, (await call("GET", "/interfaces/work", { as: "omar" })).status], [true, 200]);
 
   // Another organization joins as a co-creator.
   const partner = await invite("work", "org:southwind", "lena");
-  check("another organization is invited, and its lead sees that", (await call("GET", "/v1/me", { as: "petra" })).body.invites?.map((i) => [i.id, i.target_uuid]), [[partner, "org:southwind"]]);
-  answers("... nobody else can accept for it", await call("POST", `/v1/invites/${partner}/accept`, { as: "omar", body: {} }), 403);
-  answers("... its lead can", await call("POST", `/v1/invites/${partner}/accept`, { as: "petra", body: {} }), 200);
+  check("another organization is invited, and its lead sees that", (await call("GET", "/me", { as: "petra" })).body.invites?.map((i) => [i.id, i.target_uuid]), [[partner, "org:southwind"]]);
+  answers("... nobody else can accept for it", await call("POST", `/invites/${partner}/accept`, { as: "omar", body: {} }), 403);
+  answers("... its lead can", await call("POST", `/invites/${partner}/accept`, { as: "petra", body: {} }), 200);
   check("... and may now change it, but not manage it", (({ edit, publish, manage }) => ({ edit, publish, manage }))((await show("work", "petra")).permissions), { edit: true, publish: true, manage: false });
   const away = (org, as) => change("DELETE", "work", `/organization-authors/${org}`, {}, as);
   answers("only a lead takes it away", await away("southwind", "petra"), 403);
   answers("an organization that isn't there", await away("nowhere", "lena"), 404);
   answers("taken away", await away("southwind", "lena"), 200);
-  answers("... and out", await call("GET", "/v1/interfaces/work", { as: "petra" }), 404);
-  answers("a personal account can't join an organization's interface", await call("POST", `/v1/invites/${await invite("work", "c:tomas", "lena")}/accept`, { as: "tomas", body: {} }), 403);
+  answers("... and out", await call("GET", "/interfaces/work", { as: "petra" }), 404);
+  answers("a personal account can't join an organization's interface", await call("POST", `/invites/${await invite("work", "c:tomas", "lena")}/accept`, { as: "tomas", body: {} }), 403);
 });
 
 await part("Asking for a higher kind", async () => {
-  const path = "/v1/interfaces/first/requests";
+  const path = "/interfaces/first/requests";
   const body = { kind: "verified", reason: "People know us" };
   const ask = await call("POST", path, { as: "mira", body });
   check("a request", [ask.status, ask.body.request?.kind, ask.body.created], [200, "verified", true]);
@@ -386,7 +386,7 @@ await part("Asking for a higher kind", async () => {
 await part("Cells", async () => {
   const cells = { "x-cells-service-authorization": `Bearer ${process.env.INTERFACES_CELLS_LINK_TOKEN}` };
   await make("celled");
-  const [link, unlink] = ["/v1/interfaces/celled/cells-link", "/v1/internal/cells/interfaces/celled/unlink"];
+  const [link, unlink] = ["/interfaces/celled/cells-link", "/internal/cells/interfaces/celled/unlink"];
   const body = { cell_id: "cell-one", callback_url: "https://one.cells.example.com/interface-auth/callback", generation: 1 };
   const key = newKey();
   const linked = await call("POST", link, { as: "mira", body: { ...body, revision: 1 }, headers: cells, key });
@@ -408,9 +408,9 @@ await part("Cells", async () => {
   // Accounts did the work, or never got it, and the answer was lost. Unlinking finds out which.
   for (const [id, mode] of [["cell-lost", "lost"], ["cell-down", "down"]]) {
     await make(id);
-    const answer = await withFaults([{ path: "/sync$", mode }], () => call("POST", `/v1/interfaces/${id}/cells-link`, { as: "mira", body, headers: cells }));
+    const answer = await withFaults([{ path: "/sync$", mode }], () => call("POST", `/interfaces/${id}/cells-link`, { as: "mira", body, headers: cells }));
     answers(`a link whose answer from Accounts was ${mode}`, answer, 503, "accounts_unavailable");
-    const done = await call("POST", `/v1/internal/cells/interfaces/${id}/unlink`, { body: off, headers: cells });
+    const done = await call("POST", `/internal/cells/interfaces/${id}/unlink`, { body: off, headers: cells });
     check("... and unlinking asks Accounts what happened, and works", [done.status, done.body.status, (await asked("sync/reconcile$")).some((c) => c.body.interface_id === id)], [200, "unlinked", true]);
     check("... and nothing waits any more", (await show(id))?.pending_operation, null);
   }
@@ -418,11 +418,11 @@ await part("Cells", async () => {
 
 await part("Accounts is down, slow or answers nonsense", async () => {
   await make("patient");
-  const rename = async (name, key, copy = 0) => call("PATCH", "/v1/interfaces/patient", { as: "mira", body: { revision: await revision("patient"), name }, key, copy });
+  const rename = async (name, key, copy = 0) => call("PATCH", "/interfaces/patient", { as: "mira", body: { revision: await revision("patient"), name }, key, copy });
   for (const [mode, status] of [["down", 503], ["garbage", 502], ["error", 503]]) {
     const key = newKey();
     const body = { revision: await revision("patient"), name: `After ${mode}` };
-    const save = (copy) => call("PATCH", "/v1/interfaces/patient", { as: "mira", body, key, copy });
+    const save = (copy) => call("PATCH", "/interfaces/patient", { as: "mira", body, key, copy });
     answers(`the save when Accounts has "${mode}"`, await withFaults([{ path: "/sync$", mode }], () => save(0)), status);
     check("... the old state stays, and the save waits", (({ name, pending_operation }) => [name !== body.name, pending_operation])(await show("patient")), [true, { action: "update", can_resume: true }]);
     answers("... another change has to wait too", await rename("Other", newKey()), 409);
@@ -432,35 +432,35 @@ await part("Accounts is down, slow or answers nonsense", async () => {
 
   // The answer with the new secret is lost. `resume` gets it without the first key.
   const before = await revision("patient");
-  const lost = await withFaults([{ path: "/sync$", mode: "lost" }], () => call("POST", "/v1/interfaces/patient/rotate-secret", { as: "mira", body: { revision: before } }));
+  const lost = await withFaults([{ path: "/sync$", mode: "lost" }], () => call("POST", "/interfaces/patient/rotate-secret", { as: "mira", body: { revision: before } }));
   answers("Accounts made a new secret, but its answer is lost", lost, 503);
-  answers("a stranger can't resume it", await call("POST", "/v1/interfaces/patient/resume", { as: "yuki" }), 403);
-  answers("no Idempotency-Key", await call("POST", "/v1/interfaces/patient/resume", { as: "mira", key: null }), 422);
+  answers("a stranger can't resume it", await call("POST", "/interfaces/patient/resume", { as: "yuki" }), 403);
+  answers("no Idempotency-Key", await call("POST", "/interfaces/patient/resume", { as: "mira", key: null }), 422);
   const key = newKey();
-  const resumed = await call("POST", "/v1/interfaces/patient/resume", { as: "mira", key });
+  const resumed = await call("POST", "/interfaces/patient/resume", { as: "mira", key });
   check("its owner resumes it and gets the secret", [resumed.status, /^sif_secret_/.test(resumed.body.interface_secret), resumed.body.interface?.revision], [200, true, before + 1]);
-  check("... the same again with the same key", (await call("POST", "/v1/interfaces/patient/resume", { as: "mira", key, copy: 1 })).body, resumed.body);
-  check("resuming when nothing waits only shows the interface", (({ status, body }) => [status, body.interface?.revision, "interface_secret" in body])(await call("POST", "/v1/interfaces/patient/resume", { as: "mira" })), [200, before + 1, false]);
-  answers("the key of another interface", await call("POST", "/v1/interfaces/first/resume", { as: "mira", key }), 409);
+  check("... the same again with the same key", (await call("POST", "/interfaces/patient/resume", { as: "mira", key, copy: 1 })).body, resumed.body);
+  check("resuming when nothing waits only shows the interface", (({ status, body }) => [status, body.interface?.revision, "interface_secret" in body])(await call("POST", "/interfaces/patient/resume", { as: "mira" })), [200, before + 1, false]);
+  answers("the key of another interface", await call("POST", "/interfaces/first/resume", { as: "mira", key }), 409);
 
-  await withFaults([{ path: "/v1/userinfo$", mode: "down" }], async () => {
-    answers("nobody can sign in while Accounts is down", await call("GET", "/v1/me", { as: "mira" }), 503);
-    answers("... but visitors see the catalog", await call("GET", "/v1/interfaces"), 200);
+  await withFaults([{ path: "/userinfo$", mode: "down" }], async () => {
+    answers("nobody can sign in while Accounts is down", await call("GET", "/me", { as: "mira" }), 503);
+    answers("... but visitors see the catalog", await call("GET", "/interfaces"), 200);
   });
   await withFaults([{ path: "/publishing$", mode: "down" }], async () => {
-    answers("Organizations is down: personal interfaces work", await call("GET", "/v1/interfaces/first", { as: "mira" }), 200);
-    answers("... the ones of an organization don't", await call("GET", "/v1/interfaces/work/history", { as: "lena" }), 503, "organizations_unavailable");
-    answers("... and are never shown by mistake", await call("GET", "/v1/interfaces/work", { as: "nadia" }), 404);
-    answers("... nor the list of organizations", await call("GET", "/v1/organizations", { as: "lena" }), 503);
+    answers("Organizations is down: personal interfaces work", await call("GET", "/interfaces/first", { as: "mira" }), 200);
+    answers("... the ones of an organization don't", await call("GET", "/interfaces/work/history", { as: "lena" }), 503, "organizations_unavailable");
+    answers("... and are never shown by mistake", await call("GET", "/interfaces/work", { as: "nadia" }), 404);
+    answers("... nor the list of organizations", await call("GET", "/organizations", { as: "lena" }), 503);
   });
 
-  await withFaults([{ path: "/v1/userinfo$", mode: "slow", ms: 4000 }], async () => {
-    const busy = Array.from({ length: 30 }, (_, i) => (i % 3 ? call("GET", "/v1/interfaces/first/history", { as: "mira" }) : upload("files", random(1000), { as: "mira", name: `slow-${i}.bin` })));
+  await withFaults([{ path: "/userinfo$", mode: "slow", ms: 4000 }], async () => {
+    const busy = Array.from({ length: 30 }, (_, i) => (i % 3 ? call("GET", "/interfaces/first/history", { as: "mira" }) : upload("files", random(1000), { as: "mira", name: `slow-${i}.bin` })));
     await sleep(2500);
     const times = [];
     for (let i = 0; i < 8; i++) {
       const start = Date.now();
-      const [live, catalog] = await Promise.all([call("GET", "/readyz"), call("GET", "/v1/interfaces")]);
+      const [live, catalog] = await Promise.all([call("GET", "/readyz"), call("GET", "/interfaces")]);
       times.push(live.status === 200 && catalog.status === 200 ? Date.now() - start : Infinity);
       await sleep(700);
     }
@@ -476,24 +476,24 @@ await part("Accounts is down, slow or answers nonsense", async () => {
 await part("Every route: without sign-in, with somebody else's, and with wrong input", async () => {
   const body = { revision: 1, interface_id: "first", target: "c:tomas", name: "x", version: "1", assets: [], access: {}, kind: "verified", reason: "x" };
   const expired = { token: await token("mira", "expired") };
-  const open = [/^\/health/, /^\/readyz$/, /\/availability\//, /^\/v1\/internal\/cells\//]; // no person needed
+  const open = [/^\/health/, /^\/readyz$/, /\/availability\//, /^\/internal\/cells\//]; // no person needed
   for (const { method, path } of routes.filter((r) => !open.some((o) => o.test(r.path)))) {
     const place = path.replace("{org}", "southwind").replace("{upload}", "00000000-0000-4000-8000-999999999999").replace("/invites/{id}", "/invites/00000000-0000-4000-8000-999999999999").replace("{id}", "first") + (path.endsWith("/uploads") ? "?category=release" : "");
     const headers = { "x-filename": "x", "x-cells-service-authorization": `Bearer ${process.env.INTERFACES_CELLS_LINK_TOKEN}` };
     const more = { headers, ...(method !== "GET" && { body }) };
     const [none, old] = [await call(method, place, more), await call(method, place, { ...more, as: expired })];
-    const publicRead = method === "GET" && /^\/v1\/interfaces(\/\{id\})?$/.test(path);
+    const publicRead = method === "GET" && /^\/interfaces(\/\{id\})?$/.test(path);
     check(`${method} ${path}: ${publicRead ? "a visitor sees only what is public, and" : "no sign-in and"} an expired one is refused`, [none.status, old.status], [publicRead ? (path.endsWith("}") ? 404 : 200) : 401, 401]);
   }
   // [method, path, why one of the three doesn't exist]. Everything else has to have all.
   const without = {
-    "GET /healthz": "all", "GET /readyz": "all", "GET /health/ready": "all", "GET /v1/interfaces/availability/{id}": "all",
-    "GET /v1/me": "stranger wrong", "GET /v1/organizations": "stranger wrong", "GET /v1/people": "stranger wrong", // only about oneself
-    "GET /v1/interfaces": "none stranger", "POST /v1/interfaces": "stranger", "GET /v1/interfaces/{id}": "none",
-    "GET /v1/interfaces/{id}/readiness": "wrong", "GET /v1/interfaces/{id}/history": "wrong", "GET /v1/interfaces/{id}/requests": "wrong",
-    "GET /v1/interfaces/{id}/invites": "wrong", "GET /v1/interfaces/{id}/uploads": "wrong", "POST /v1/internal/cells/interfaces/{id}/unlink": "none",
+    "GET /healthz": "all", "GET /readyz": "all", "GET /health/ready": "all", "GET /interfaces/availability/{id}": "all",
+    "GET /me": "stranger wrong", "GET /organizations": "stranger wrong", "GET /people": "stranger wrong", // only about oneself
+    "GET /interfaces": "none stranger", "POST /interfaces": "stranger", "GET /interfaces/{id}": "none",
+    "GET /interfaces/{id}/readiness": "wrong", "GET /interfaces/{id}/history": "wrong", "GET /interfaces/{id}/requests": "wrong",
+    "GET /interfaces/{id}/invites": "wrong", "GET /interfaces/{id}/uploads": "wrong", "POST /internal/cells/interfaces/{id}/unlink": "none",
   };
-  answers("readiness, for a stranger", await call("GET", "/v1/interfaces/first/readiness", { as: "yuki" }), 403);
+  answers("readiness, for a stranger", await call("GET", "/interfaces/first/readiness", { as: "yuki" }), 403);
   for (const { method, path } of routes) {
     const mine = seen.filter((s) => s.method === method && pattern(path).test(s.path));
     const has = { normal: mine.some((s) => s.status < 300), none: mine.some((s) => s.status === 401 && !s.signedIn), stranger: mine.some((s) => s.signedIn && [403, 404].includes(s.status)), wrong: mine.some((s) => [400, 404, 409, 413, 415, 422].includes(s.status)) };
@@ -519,7 +519,7 @@ await part("move-data", async () => {
   const everything = async () => {
     const wrong = [];
     for (const { id, name, bytes } of rows) {
-      const got = await call("GET", `/v1/interfaces/first/uploads/${id}`, { as: "mira" });
+      const got = await call("GET", `/interfaces/first/uploads/${id}`, { as: "mira" });
       if (got.status !== 200 || !got.bytes.equals(bytes)) wrong.push([name, got.status]);
     }
     return wrong;
@@ -550,7 +550,7 @@ await part("move-data", async () => {
   fs.writeFileSync(`${old}/${rows[0].id}`, damaged);
   const bad = await move();
   check("a damaged file: it stops with an error that names it", [bad.code !== 0, bad.output.includes(rows[0].id)], [true, true]);
-  check("... and the server doesn't give out the damaged one", (await call("GET", `/v1/interfaces/first/uploads/${rows[0].id}`, { as: "mira" })).status !== 200);
+  check("... and the server doesn't give out the damaged one", (await call("GET", `/interfaces/first/uploads/${rows[0].id}`, { as: "mira" })).status !== 200);
   fs.writeFileSync(`${old}/${rows[0].id}`, rows[0].bytes);
   folder.find((f) => f[0] === rows[0].id)[1] = fs.statSync(`${old}/${rows[0].id}`).mtimeMs;
   folder.find((f) => f[0] === lost.id)[1] = fs.statSync(`${old}/${lost.id}`).mtimeMs;

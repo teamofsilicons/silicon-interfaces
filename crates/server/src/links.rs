@@ -9,11 +9,11 @@ const OLD_PHOTOS: &str = "https://accounts.teamofsilicons.com/v1/photos/";
 impl Config {
     fn current_link(&self, link: &str) -> Option<String> {
         let (backend, path, rest) = if let Some(rest) = link.strip_prefix(OLD_FILES) {
-            (&self.public_url, "/v1/", rest)
+            (&self.public_url, "/", rest)
         } else {
             (
                 &self.accounts_url,
-                "/v1/photos/",
+                "/photos/",
                 link.strip_prefix(OLD_PHOTOS)?,
             )
         };

@@ -2,7 +2,7 @@
 import http from 'node:http';
 import {readFileSync} from 'node:fs';
 const page=readFileSync(new URL('./qa-client.html',import.meta.url));
-const targets={'silicon-apps':['http://localhost:8766','/v1/apps?mine=true'],'silicon-interfaces':['http://localhost:8670','/v1/me']};
+const targets={'silicon-apps':['http://localhost:8766','/apps?mine=true'],'silicon-interfaces':['http://localhost:8670','/me']};
 http.createServer(async(req,res)=>{
  if(req.url==='/probe'&&req.method==='POST'){
   if(req.headers.origin!=='http://localhost:8672'){res.writeHead(403);return res.end();}

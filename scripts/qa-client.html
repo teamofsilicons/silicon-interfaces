@@ -18,15 +18,15 @@ document.querySelector('#signin').onclick=async()=>{
  sessionStorage.setItem('interface-qa-flow',JSON.stringify({verifier,state,interface_id:id.value,key:crypto.randomUUID()}));
  location.href=A+'/interface-authorize?'+new URLSearchParams({interface_id:id.value,redirect_uri:redirect,state,code_challenge:challenge,code_challenge_method:'S256'});
 };
-document.querySelector('#refresh').onclick=async()=>{try{pending??={key:crypto.randomUUID(),token:session.refresh_token};session=await post('/v1/interface-auth/token',{interface_id:id.value,grant_type:'refresh_token',refresh_token:pending.token},pending.key);pending=null;display(summary(session));controls();}catch(e){display(e.message)}};
-document.querySelector('#inspect').onclick=async()=>{try{display(await post('/v1/interface-auth/introspect',{interface_id:id.value,refresh_token:session.refresh_token}));}catch(e){display(e.message)}};
+document.querySelector('#refresh').onclick=async()=>{try{pending??={key:crypto.randomUUID(),token:session.refresh_token};session=await post('/interface-auth/token',{interface_id:id.value,grant_type:'refresh_token',refresh_token:pending.token},pending.key);pending=null;display(summary(session));controls();}catch(e){display(e.message)}};
+document.querySelector('#inspect').onclick=async()=>{try{display(await post('/interface-auth/introspect',{interface_id:id.value,refresh_token:session.refresh_token}));}catch(e){display(e.message)}};
 document.querySelector('#probe').onclick=async()=>{try{const results=[];for(const [app,data]of Object.entries(session.apps??{})){if(!['silicon-apps','silicon-interfaces'].includes(app))continue;const r=await fetch('/probe',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({app_id:app,access_token:data.access_token})});results.push(await r.json());}display({target_api_results:results});}catch(e){display(e.message)}};
-document.querySelector('#logout').onclick=async()=>{try{await post('/v1/interface-auth/revoke',{interface_id:id.value,refresh_token:session.refresh_token});const result=await post('/v1/interface-auth/introspect',{interface_id:id.value,refresh_token:session.refresh_token});session=null;controls();display({signed_out:true,introspection:result});}catch(e){display(e.message)}};
+document.querySelector('#logout').onclick=async()=>{try{await post('/interface-auth/revoke',{interface_id:id.value,refresh_token:session.refresh_token});const result=await post('/interface-auth/introspect',{interface_id:id.value,refresh_token:session.refresh_token});session=null;controls();display({signed_out:true,introspection:result});}catch(e){display(e.message)}};
 const query=new URLSearchParams(location.search);
 if(query.has('code')||query.has('error')){
  try{const flow=JSON.parse(sessionStorage.getItem('interface-qa-flow'));if(!flow||query.get('state')!==flow.state)throw Error('State mismatch.');id.value=flow.interface_id;
   if(query.has('error')){display({denied:true,error:query.get('error')});sessionStorage.removeItem('interface-qa-flow');history.replaceState({},'',redirect);}
-  else{session=await post('/v1/interface-auth/token',{interface_id:id.value,grant_type:'authorization_code',code:query.get('code'),redirect_uri:redirect,code_verifier:flow.verifier},flow.key);sessionStorage.removeItem('interface-qa-flow');history.replaceState({},'',redirect);display(summary(session));controls();}
+  else{session=await post('/interface-auth/token',{interface_id:id.value,grant_type:'authorization_code',code:query.get('code'),redirect_uri:redirect,code_verifier:flow.verifier},flow.key);sessionStorage.removeItem('interface-qa-flow');history.replaceState({},'',redirect);display(summary(session));controls();}
  }catch(e){display(e.message);}
 }
 </script></html>

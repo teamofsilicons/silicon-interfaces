@@ -230,7 +230,7 @@ async fn internal(
         .request(
             method,
             format!(
-                "{}/v1/internal/interfaces{}",
+                "{}/internal/interfaces{}",
                 app.config.accounts_url.trim_end_matches('/'),
                 path
             ),
@@ -556,6 +556,7 @@ fn routes(app: App, limiter: Arc<rate_limit::Limiter>) -> Router {
         )
         // The questions of the platform are neither counted nor logged.
         .merge(health::routes())
+        .layer(axum::middleware::from_fn(health::count_requests))
         .layer(from_fn_with_state(app.clone(), health::say_goodbye))
         .with_state(app)
 }

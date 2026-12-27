@@ -4,8 +4,8 @@ import os from "node:os";
 import { answers, asked, call, check, control, copies, finish, host, makeBucket, newKey, part, pathOf, random, ready, sha256, sleep, sql, stored, until, upload, withFaults } from "./tools.mjs";
 
 const [ONE, TWO] = [0, 1];
-const create = (id, more) => call("POST", "/v1/interfaces", { as: "mira", body: { interface_id: id, name: `Interface ${id}`, app_ids: ["briefcase"] }, ...more });
-const read = async (id, copy = ONE) => (await call("GET", `/v1/interfaces/${id}`, { as: "mira", copy })).body.interface;
+const create = (id, more) => call("POST", "/interfaces", { as: "mira", body: { interface_id: id, name: `Interface ${id}`, app_ids: ["briefcase"] }, ...more });
+const read = async (id, copy = ONE) => (await call("GET", `/interfaces/${id}`, { as: "mira", copy })).body.interface;
 const probe = (copy) => call("GET", "/readyz", { copy }).then((a) => a.status);
 const kept = {}; // files that must be there until the end: path -> checksum
 
@@ -37,7 +37,7 @@ await part("What copy 1 saves, copy 2 reads at once", async () => {
   check("... and copy 2 gives the same answer", b.body, a.body);
   check("... and Accounts saw one save", new Set((await asked("POST .*/sync$")).filter((c) => c.body.interface_id === "twins").map((c) => c.key)).size, 1);
 
-  const change = (name, copy) => call("PATCH", "/v1/interfaces/alpha", { as: "mira", body: { revision: 1, name }, copy });
+  const change = (name, copy) => call("PATCH", "/interfaces/alpha", { as: "mira", body: { revision: 1, name }, copy });
   const both = await Promise.all([change("First", ONE), change("Second", TWO)]);
   check("two changes of the same revision at both copies: one wins, the other is refused", both.map((x) => x.status).sort(), [200, 409]);
   check("... and both copies show the winner", [(await read("alpha")).name, (await read("alpha", TWO)).name], Array(2).fill(both.find((x) => x.status === 200)?.body.interface.name));
@@ -58,14 +58,14 @@ await part("What copy 1 saves, copy 2 reads at once", async () => {
     check("... and copy 2 gives it back byte for byte", sha256((await call("GET", pathOf(large.body.upload.url), { as: "mira", copy: TWO })).bytes), sha256(big));
   }
 
-  const invite = await call("POST", "/v1/interfaces/alpha/invites", { as: "mira", body: { target: "c:tomas" } });
+  const invite = await call("POST", "/interfaces/alpha/invites", { as: "mira", body: { target: "c:tomas" } });
   answers("an invitation sent at copy 1", invite, 200);
-  answers("... is accepted at copy 2", await call("POST", `/v1/invites/${invite.body.invite.id}/accept`, { as: "tomas", body: {}, copy: TWO }), 200);
+  answers("... is accepted at copy 2", await call("POST", `/invites/${invite.body.invite.id}/accept`, { as: "tomas", body: {}, copy: TWO }), 200);
   check("... and copy 1 knows both creators", (await read("alpha")).creators.map((c) => c.id), ["c:mira", "c:tomas"]);
 });
 
 await part("120 requests a minute for each visitor, counted over both copies", async () => {
-  const path = "/v1/interfaces/availability/free-id";
+  const path = "/interfaces/availability/free-id";
   const count = async (requests) => {
     const statuses = (await Promise.all(requests.map((r, i) => call("GET", path, { copy: i % 2, ...r })))).map((a) => a.status);
     return [200, 429].map((s) => statuses.filter((x) => x === s).length);
@@ -146,13 +146,13 @@ await part("SIGTERM to copy 1 in the middle of requests", async () => {
   const people = Array.from({ length: 10 }, async (_, i) => {
     for (let n = 0; working; n++) {
       const copy = open && i % 2 === 0 ? ONE : TWO;
-      const request = n % 3 === 0 ? call("POST", "/v1/interfaces", { as: "mira", copy, body: { interface_id: `load-${i}-${n}`, name: "Load", app_ids: ["dm"] } }) : call("GET", "/v1/me", { as: "mira", copy });
+      const request = n % 3 === 0 ? call("POST", "/interfaces", { as: "mira", copy, body: { interface_id: `load-${i}-${n}`, name: "Load", app_ids: ["dm"] } }) : call("GET", "/me", { as: "mira", copy });
       const answer = await request;
       results.push(answer);
       if (copy === ONE && stopping) inside.push(answer);
     }
   });
-  await control("faults", [{ path: "/v1/userinfo$", mode: "slow", ms: 1200 }]);
+  await control("faults", [{ path: "/userinfo$", mode: "slow", ms: 1200 }]);
   await sleep(2500);
   stopping = true;
   const start = Date.now();
@@ -190,7 +190,7 @@ await part("Both are removed and started again, with nothing kept", async () => 
   });
   const state = async (copy) => {
     const get = async (path) => (await call("GET", path, { as: "mira", copy })).body;
-    return Promise.all(["/v1/interfaces?mine=true", "/v1/interfaces/alpha/uploads", "/v1/interfaces/alpha/invites", "/v1/interfaces/alpha/history", "/v1/people"].map(get));
+    return Promise.all(["/interfaces?mine=true", "/interfaces/alpha/uploads", "/interfaces/alpha/invites", "/interfaces/alpha/history", "/people"].map(get));
   };
   const rows = await sql("SELECT interface_id,state::text,revision FROM interfaces ORDER BY 1");
   await Promise.all([host("start 1"), host("start 2")]);

@@ -15,11 +15,11 @@ test('public catalog fetches live API data and handles discovery failures', asyn
   let apiMode='ok', receivedQuery, receivedOffset, receivedLimit, receivedHeaders;
   const api = createServer((req,res) => {
     const url = new URL(req.url, 'http://localhost'); receivedQuery=url.searchParams.get('q'); receivedOffset=url.searchParams.get('offset'); receivedLimit=url.searchParams.get('limit'); receivedHeaders=req.headers;
-    if (apiMode === 'redirect') {res.writeHead(302,{location:'/v1/interfaces'}).end();return;}
+    if (apiMode === 'redirect') {res.writeHead(302,{location:'/interfaces'}).end();return;}
     if (apiMode === 'failure') {res.writeHead(500).end();return;}
     res.setHeader('content-type','application/json');
-    if (url.pathname === '/v1/interfaces') res.end(JSON.stringify(apiMode === 'invalid' ? {wrong:[]} : {interfaces:apiMode === 'empty' ? [] : [fixture,{...fixture,interface_id:'draft',published:false}],pagination:{has_more:apiMode === 'pages'}}));
-    else if (url.pathname === '/v1/interfaces/potato') res.end(JSON.stringify({interface:fixture}));
+    if (url.pathname === '/interfaces') res.end(JSON.stringify(apiMode === 'invalid' ? {wrong:[]} : {interfaces:apiMode === 'empty' ? [] : [fixture,{...fixture,interface_id:'draft',published:false}],pagination:{has_more:apiMode === 'pages'}}));
+    else if (url.pathname === '/interfaces/potato') res.end(JSON.stringify({interface:fixture}));
     else res.writeHead(404).end();
   });
   api.listen(0,'127.0.0.1');await once(api,'listening');

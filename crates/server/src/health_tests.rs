@@ -27,7 +27,7 @@ async fn it_refuses_work_until_the_database_is_current() {
     let old = json!({"status":"database_needs_migrate"});
     assert_eq!(ask(&url, "/healthz").await, (200, json!({"status":"ok"})));
     assert_eq!(ask(&url, "/readyz").await, (503, old));
-    let (status, body) = ask(&url, "/v1/interfaces").await;
+    let (status, body) = ask(&url, "/interfaces").await;
     assert_eq!((status, &body["error"]["code"]), (503, &json!("not_ready")));
     assert_eq!(ask(&url, "/health/ready").await.0, 200);
     // Several at once do the work once.
@@ -40,7 +40,7 @@ async fn it_refuses_work_until_the_database_is_current() {
     // The last answer counts for a second.
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(ask(&url, "/readyz").await, (200, json!({"status":"ok"})));
-    assert_eq!(ask(&url, "/v1/interfaces").await.0, 200);
+    assert_eq!(ask(&url, "/interfaces").await.0, 200);
     // A newer program was here. The older one can still run beside it, and `migrate` accepts it.
     sqlx::query("INSERT INTO _sqlx_migrations(version,description,success,checksum,execution_time) VALUES(9999,'newer',true,'',0)")
         .execute(&app.db).await.unwrap();
@@ -54,13 +54,13 @@ async fn it_refuses_work_until_the_database_is_current() {
     assert_eq!(app.health.database(&nowhere).await, "ok");
 
     // When it stops, it says so, and asks its callers to connect again.
-    let open = reqwest::get(format!("{url}/v1/interfaces")).await.unwrap();
+    let open = reqwest::get(format!("{url}/interfaces")).await.unwrap();
     assert!(open.headers().get("connection").is_none());
     app.health.stop();
     let stopping = json!({"status":"stopping"});
     assert_eq!(ask(&url, "/readyz").await, (503, stopping));
     assert_eq!(ask(&url, "/healthz").await.0, 200);
-    let last = reqwest::get(format!("{url}/v1/interfaces")).await.unwrap();
+    let last = reqwest::get(format!("{url}/interfaces")).await.unwrap();
     assert_eq!(
         (last.status().as_u16(), &last.headers()["connection"]),
         (200, &"close".parse().unwrap())
@@ -82,7 +82,7 @@ async fn without_a_database_it_runs_but_is_not_ready() {
     let unavailable = json!({"status":"database_unavailable"});
     assert_eq!(ask(&url, "/healthz").await.0, 200);
     assert_eq!(ask(&url, "/readyz").await, (503, unavailable));
-    assert_eq!(ask(&url, "/v1/interfaces").await.0, 503);
+    assert_eq!(ask(&url, "/interfaces").await.0, 503);
     // The platform asks more often than a visitor may.
     for _ in 0..150 {
         assert_eq!(ask(&url, "/healthz").await.0, 200);
@@ -111,7 +111,7 @@ async fn several_servers_acknowledge_every_receipt_once() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     Arc::get_mut(&mut app.config).unwrap().accounts_url =
         format!("http://{}", listener.local_addr().unwrap());
-    let accounts = Router::new().route("/v1/internal/interfaces/sync/ack", accounts);
+    let accounts = Router::new().route("/internal/interfaces/sync/ack", accounts);
     let accounts = tokio::spawn(async move { axum::serve(listener, accounts).await.unwrap() });
     // The oldest one is refused. One has no answer yet, and one is acknowledged already.
     for n in 1..=12_u128 {

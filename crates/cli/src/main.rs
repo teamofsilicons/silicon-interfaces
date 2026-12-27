@@ -55,34 +55,34 @@ An address is taken from its flag (--accounts-backend-url), else the environment
 has its own saved sign-in, and a token is only ever sent to the backends it was made for.";
 
 const ROUTES: &str = "\
-ROUTES (PATH may omit /v1/; ID is an interface_id; writes take a JSON --body)
-  GET    /v1/me                              Your account, creation eligibility and pending invitations
-  GET    /v1/interfaces?q=TEXT               Search published interfaces (&limit, &offset)
-  GET    /v1/interfaces?mine=true            Interfaces you manage (&deleted=true: recoverable ones)
-  GET    /v1/interfaces/availability/ID      Whether an interface_id is free
-  POST   /v1/interfaces                      Create: {\"interface_id\",\"name\",\"app_ids\":[...],
+ROUTES (PATH may omit /; ID is an interface_id; writes take a JSON --body)
+  GET    /me                              Your account, creation eligibility and pending invitations
+  GET    /interfaces?q=TEXT               Search published interfaces (&limit, &offset)
+  GET    /interfaces?mine=true            Interfaces you manage (&deleted=true: recoverable ones)
+  GET    /interfaces/availability/ID      Whether an interface_id is free
+  POST   /interfaces                      Create: {\"interface_id\",\"name\",\"app_ids\":[...],
                                              \"kind\"?: unverified|verified|trusted, \"logo_url\"?, \"organization_id\"?}
-  GET    /v1/interfaces/ID                   One interface, with its management details for creators
-  PATCH  /v1/interfaces/ID                   Update: {\"revision\":N, ...changed fields}
-  DELETE /v1/interfaces/ID                   Delete (restorable for 30 days): {\"interface_id\":ID,\"revision\":N}
-  POST   /v1/interfaces/ID/restore           {\"revision\":N}
-  GET    /v1/interfaces/ID/readiness         What publishing still needs
-  POST   /v1/interfaces/ID/publish           {\"revision\":N} (/unpublish likewise)
-  POST   /v1/interfaces/ID/uploads?category=image|release   A file's raw bytes (use `upload`)
-  GET    /v1/interfaces/ID/uploads           Its uploaded files
-  POST   /v1/interfaces/ID/releases          {\"revision\":N,\"version\",\"notes\"?,\"assets\":[{\"platform\",\"upload_id\"}]}
-  POST   /v1/interfaces/ID/rotate-secret     {\"revision\":N}; the new secret is shown once
-  GET    /v1/interfaces/ID/history           Changes and who made them
-  GET    /v1/interfaces/ID/requests          Verification and trust requests (POST to make one)
-  GET    /v1/interfaces/ID/invites           Its creator invitations
-  POST   /v1/interfaces/ID/invites           Invite a co-creator: {\"target\":\"c:ID\" | \"si:ID\" | \"org:ID\"}
-  POST   /v1/invites/INVITE_ID/accept        Accept an invitation (/decline to refuse); whoami lists yours
-  POST   /v1/interfaces/ID/leave             Stop being a creator: {\"revision\":N} (at least one must remain)
-  PUT    /v1/interfaces/ID/organization-access   {\"revision\":N,\"access\":{...}}
-  DELETE /v1/interfaces/ID/organization-authors/ORG   {\"revision\":N}
-  GET    /v1/organizations                   Your organization publishing context
-  GET    /v1/people                          Invitation counts
-  POST   /v1/interfaces/ID/resume            Finish an interrupted change
+  GET    /interfaces/ID                   One interface, with its management details for creators
+  PATCH  /interfaces/ID                   Update: {\"revision\":N, ...changed fields}
+  DELETE /interfaces/ID                   Delete (restorable for 30 days): {\"interface_id\":ID,\"revision\":N}
+  POST   /interfaces/ID/restore           {\"revision\":N}
+  GET    /interfaces/ID/readiness         What publishing still needs
+  POST   /interfaces/ID/publish           {\"revision\":N} (/unpublish likewise)
+  POST   /interfaces/ID/uploads?category=image|release   A file's raw bytes (use `upload`)
+  GET    /interfaces/ID/uploads           Its uploaded files
+  POST   /interfaces/ID/releases          {\"revision\":N,\"version\",\"notes\"?,\"assets\":[{\"platform\",\"upload_id\"}]}
+  POST   /interfaces/ID/rotate-secret     {\"revision\":N}; the new secret is shown once
+  GET    /interfaces/ID/history           Changes and who made them
+  GET    /interfaces/ID/requests          Verification and trust requests (POST to make one)
+  GET    /interfaces/ID/invites           Its creator invitations
+  POST   /interfaces/ID/invites           Invite a co-creator: {\"target\":\"c:ID\" | \"si:ID\" | \"org:ID\"}
+  POST   /invites/INVITE_ID/accept        Accept an invitation (/decline to refuse); whoami lists yours
+  POST   /interfaces/ID/leave             Stop being a creator: {\"revision\":N} (at least one must remain)
+  PUT    /interfaces/ID/organization-access   {\"revision\":N,\"access\":{...}}
+  DELETE /interfaces/ID/organization-authors/ORG   {\"revision\":N}
+  GET    /organizations                   Your organization publishing context
+  GET    /people                          Invitation counts
+  POST   /interfaces/ID/resume            Finish an interrupted change
 
 Writes are sent with an Idempotency-Key. When an outcome is unknown, retry with the printed key.";
 
@@ -276,7 +276,7 @@ enum Command {
     Request {
         /// GET, POST, PATCH, PUT or DELETE.
         method: String,
-        /// For example /v1/interfaces/potato/history.
+        /// For example /interfaces/potato/history.
         path: String,
         #[command(flatten)]
         body: JsonBody,
@@ -531,7 +531,7 @@ fn plan(command: &Command) -> anyhow::Result<Option<Call>> {
             let method = Method::from_bytes(method.to_ascii_uppercase().as_bytes())
                 .context("Use GET, POST, PATCH, PUT or DELETE.")?;
             let path = path.trim_start_matches('/');
-            let path = path.strip_prefix("v1/").unwrap_or(path).to_owned();
+            let path = path.strip_prefix("").unwrap_or(path).to_owned();
             call(method, path, body.read()?, Required)
         }
     }))
@@ -631,7 +631,7 @@ async fn main() -> anyhow::Result<()> {
             // shortcut: silicon-accounts-client's revoke_public_client only names Accounts' own
             // clients, so this is the same RFC 7009 call by hand; use the client once it covers apps.
             let response = reqwest::Client::new()
-                .post(format!("{}/v1/oauth/revoke", at.accounts))
+                .post(format!("{}/oauth/revoke", at.accounts))
                 .form(&[("token", token), ("client_id", APP_ID)])
                 .send()
                 .await
@@ -1141,7 +1141,7 @@ mod tests {
             (c.method, c.path.as_str()),
             (Method::POST, "invites/i1/accept")
         );
-        let c = planned(&["request", "patch", "/v1/interfaces/potato", "--body", "{}"]);
+        let c = planned(&["request", "patch", "/interfaces/potato", "--body", "{}"]);
         assert_eq!(
             (c.method, c.path.as_str(), c.revision_of),
             (Method::PATCH, "interfaces/potato", None)
