@@ -5,6 +5,7 @@ name: Server tests
 # backend.yml tests the finished image.
 on:
   pull_request:
+    branches: [staging]
   push:
     branches: [main]
 
