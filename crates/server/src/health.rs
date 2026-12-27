@@ -1,11 +1,18 @@
 //! Whether this server runs, whether it can work, and how it stops.
 use super::*;
-use axum::{extract::{MatchedPath, Request}, http::header::CONNECTION, middleware::Next};
+use axum::{
+    extract::{MatchedPath, Request},
+    http::header::CONNECTION,
+    middleware::Next,
+};
 use std::{
     collections::BTreeMap,
     fs,
     process::Command,
-    sync::{Mutex, OnceLock, atomic::{AtomicBool, AtomicU64, Ordering}},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::{
@@ -25,10 +32,20 @@ static REQUESTS_BY_ENDPOINT: OnceLock<Mutex<BTreeMap<String, u64>>> = OnceLock::
 
 pub(crate) async fn count_requests(request: Request, next: Next) -> axum::response::Response {
     STARTED.get_or_init(Instant::now);
-    let endpoint = request.extensions().get::<MatchedPath>().map(|matched| matched.as_str().to_owned()).unwrap_or_else(|| "<unmatched>".to_owned());
-    if !matches!(endpoint.as_str(), "/health" | "/healthz" | "/readyz" | "/health/ready") {
+    let endpoint = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|matched| matched.as_str().to_owned())
+        .unwrap_or_else(|| "<unmatched>".to_owned());
+    if !matches!(
+        endpoint.as_str(),
+        "/health" | "/healthz" | "/readyz" | "/health/ready"
+    ) {
         REQUESTS_TOTAL.fetch_add(1, Ordering::Relaxed);
-        if let Ok(mut by_endpoint) = REQUESTS_BY_ENDPOINT.get_or_init(|| Mutex::new(BTreeMap::new())).lock() {
+        if let Ok(mut by_endpoint) = REQUESTS_BY_ENDPOINT
+            .get_or_init(|| Mutex::new(BTreeMap::new()))
+            .lock()
+        {
             *by_endpoint.entry(endpoint).or_default() += 1;
         }
     }
@@ -40,7 +57,11 @@ pub(crate) async fn metrics() -> impl axum::response::IntoResponse {
 }
 
 fn snapshot() -> serde_json::Value {
-    let by_endpoint = REQUESTS_BY_ENDPOINT.get_or_init(|| Mutex::new(BTreeMap::new())).lock().map(|values| values.clone()).unwrap_or_default();
+    let by_endpoint = REQUESTS_BY_ENDPOINT
+        .get_or_init(|| Mutex::new(BTreeMap::new()))
+        .lock()
+        .map(|values| values.clone())
+        .unwrap_or_default();
     let (memory_used, memory_total) = memory();
     let (storage_used, storage_total) = storage();
     serde_json::json!({
@@ -55,17 +76,48 @@ fn snapshot() -> serde_json::Value {
 }
 
 fn memory() -> (Option<u64>, Option<u64>) {
-    let used = fs::read_to_string("/proc/self/status").ok().and_then(|status| status.lines().find_map(|line| line.strip_prefix("VmRSS:")?.split_whitespace().next()?.parse::<u64>().ok().map(|kb| kb * 1024)));
-    let total = fs::read_to_string("/proc/meminfo").ok().and_then(|info| info.lines().find_map(|line| line.strip_prefix("MemTotal:")?.split_whitespace().next()?.parse::<u64>().ok().map(|kb| kb * 1024)));
+    let used = fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status.lines().find_map(|line| {
+                line.strip_prefix("VmRSS:")?
+                    .split_whitespace()
+                    .next()?
+                    .parse::<u64>()
+                    .ok()
+                    .map(|kb| kb * 1024)
+            })
+        });
+    let total = fs::read_to_string("/proc/meminfo").ok().and_then(|info| {
+        info.lines().find_map(|line| {
+            line.strip_prefix("MemTotal:")?
+                .split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()
+                .map(|kb| kb * 1024)
+        })
+    });
     (used, total)
 }
 
 fn storage() -> (Option<u64>, Option<u64>) {
-    let Ok(output) = Command::new("df").args(["-kP", "/"]).output() else { return (None, None) };
-    let Some(line) = String::from_utf8_lossy(&output.stdout).lines().nth(1) else { return (None, None) };
+    let Ok(output) = Command::new("df").args(["-kP", "/"]).output() else {
+        return (None, None);
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let Some(line) = stdout.lines().nth(1) else {
+        return (None, None);
+    };
     let mut fields = line.split_whitespace();
-    let total = fields.nth(1).and_then(|value| value.parse::<u64>().ok()).map(|kb| kb * 1024);
-    let used = fields.next().and_then(|value| value.parse::<u64>().ok()).map(|kb| kb * 1024);
+    let total = fields
+        .nth(1)
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(|kb| kb * 1024);
+    let used = fields
+        .next()
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(|kb| kb * 1024);
     (used, total)
 }
 
@@ -74,7 +126,16 @@ mod metrics_tests {
     #[test]
     fn health_snapshot_has_stable_fields() {
         let value = super::snapshot();
-        for key in ["status", "service", "uptime_seconds", "memory", "storage", "requests_total", "requests_by_endpoint", "process"] {
+        for key in [
+            "status",
+            "service",
+            "uptime_seconds",
+            "memory",
+            "storage",
+            "requests_total",
+            "requests_by_endpoint",
+            "process",
+        ] {
             assert!(value.get(key).is_some(), "missing {key}");
         }
     }
