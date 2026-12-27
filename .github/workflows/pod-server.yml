@@ -7,7 +7,7 @@ on:
   pull_request:
     branches: [staging]
   push:
-    branches: [main]
+    branches: [staging]
 
 permissions:
   contents: read
