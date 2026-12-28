@@ -1,6 +1,6 @@
 # Interfaces as pods
 
-Last updated: 2026-12-26
+Last updated: 2026-12-29
 
 A pod is one running copy of the server. It keeps nothing for itself, so any copy can answer any request and can stop at any moment. Records are in PostgreSQL, uploaded files in S3.
 
@@ -17,7 +17,7 @@ A pod is one running copy of the server. It keeps nothing for itself, so any cop
 | `test/` | The test programs, and a stand-in for Accounts and Organizations with made-up people |
 | `with-services.sh` | A throwaway PostgreSQL and S3 for the Rust tests |
 
-GitHub runs `test.sh` for every pull request and every push to `main`: see [`backend.yml`](../../.github/workflows/backend.yml). A push to `main` also goes live, but only while the variable `SILICON_DEPLOYS` is `on`.
+GitHub runs `test.sh` for every pull request into `staging` and every push to it: see [`backend.yml`](../../.github/workflows/backend.yml). A push to `staging` also stores the tested image. A merge of `staging` into `main` puts that image live, but only while the variable `SILICON_DEPLOYS` is `on`.
 
 ## Run it on your own computer
 
