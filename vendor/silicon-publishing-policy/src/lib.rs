@@ -3,6 +3,7 @@
 //! Never deserialize a caller-supplied context as authorization.
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -253,6 +254,20 @@ fn integration_base<'a>(base: &'a str, audience: &str) -> Result<&'a str, String
     Ok(base.trim_end_matches('/'))
 }
 
+/// One client for the whole process, so that calls reuse open connections. It keeps no answers.
+fn http() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client);
+    }
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|_| "Organizations is unavailable.")?;
+    Ok(CLIENT.get_or_init(|| client))
+}
+
 pub async fn lookup_publisher(
     base: &str,
     audience: &str,
@@ -263,12 +278,7 @@ pub async fn lookup_publisher(
         return Ok(None);
     }
     let base = integration_base(base, audience)?;
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|_| "Organizations is unavailable.")?;
-    let mut response = client
+    let mut response = http()?
         .get(format!("{base}/v1/integrations/{audience}/publishers/{id}"))
         .bearer_auth(token)
         .send()
@@ -402,12 +412,7 @@ pub async fn fetch(
     account: &str,
 ) -> Result<Context, String> {
     let base = integration_base(base, audience)?;
-    let http = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|_| "Organizations is unavailable.")?;
-    let response = http
+    let response = http()?
         .get(format!(
             "{}/v1/integrations/{audience}/publishing",
             base.trim_end_matches('/')
@@ -434,6 +439,9 @@ pub async fn fetch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
     fn member() -> Context {
         Context {
             account_uuid: "alice".into(),
@@ -538,6 +546,81 @@ mod tests {
         p.grants[0].permissions.insert(Permission::Create);
         assert!(p.validate().is_err());
     }
+
+    /// A stand-in for Organizations. Returns its address and, for every request, the number of the
+    /// connection it came on. Every answer has another organization name.
+    fn organizations() -> (String, Arc<Mutex<Vec<usize>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = asked.clone();
+        std::thread::spawn(move || {
+            for (connection, stream) in listener.incoming().enumerate() {
+                let (mut stream, log) = (stream.unwrap(), log.clone());
+                std::thread::spawn(move || {
+                    let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+                    while let Some(Ok(first)) = lines.next() {
+                        while lines.next().is_some_and(|l| l.is_ok_and(|l| !l.is_empty())) {}
+                        let mut log = log.lock().unwrap();
+                        log.push(connection);
+                        let org = format!(
+                            r#"{{"org_id":"example","name":"{}","admin":false}}"#,
+                            log.len()
+                        );
+                        let body = if first.contains("/publishers/") {
+                            org
+                        } else {
+                            format!(r#"{{"account_uuid":"alice","organizations":[{org}]}}"#)
+                        };
+                        let length = body.len();
+                        write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n{body}"
+                        )
+                        .unwrap();
+                    }
+                });
+            }
+        });
+        (base, asked)
+    }
+
+    #[test]
+    fn calls_share_a_connection_but_no_answer_and_survive_the_end_of_a_runtime() {
+        let (base, asked) = organizations();
+        let run = |calls: usize| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                for _ in 0..calls {
+                    let context = fetch(&base, "silicon-apps", "token", "alice")
+                        .await
+                        .unwrap();
+                    let answers = asked.lock().unwrap().len().to_string();
+                    assert_eq!(context.organizations[0].name, answers);
+                }
+            });
+            runtime
+        };
+        let connections = || asked.lock().unwrap().clone();
+
+        let first = run(2);
+        assert_eq!(connections(), [0, 0]);
+        // The other calls to Organizations use the same connection.
+        first.block_on(async {
+            let publisher = lookup_publisher(&base, "silicon-apps", "token", "example").await;
+            assert_eq!(publisher.unwrap().unwrap().name, "3");
+            let context = fetch_service(&base, "silicon-apps", "secret", "alice").await;
+            assert_eq!(context.unwrap().organizations[0].name, "4");
+        });
+        assert_eq!(connections(), [0, 0, 0, 0]);
+        // A connection ends with the runtime that opened it. The next runtime opens its own.
+        drop(first);
+        run(2);
+        assert_eq!(connections(), [0, 0, 0, 0, 1, 1]);
+    }
 }
 
 async fn read_context(mut response: reqwest::Response, account: &str) -> Result<Context, String> {
@@ -588,12 +671,7 @@ pub async fn fetch_service(
     {
         return Err("Invalid service publishing request.".into());
     }
-    let http = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| "Organizations is unavailable.")?;
-    let response = http
+    let response = http()?
         .get(format!(
             "{}/v1/integrations/{service}/publishing/accounts/{account}",
             base.trim_end_matches('/')
