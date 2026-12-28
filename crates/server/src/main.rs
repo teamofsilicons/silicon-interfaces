@@ -492,18 +492,10 @@ async fn serve() -> anyhow::Result<()> {
         receipt_saved: Default::default(),
         config: Arc::new(config),
     };
-    let developer_proxy_ip = setting("INTERFACES_DEVELOPER_PROXY_IP")
-        .map(|value| value.parse::<std::net::IpAddr>())
-        .transpose()?;
     let site_token = setting("INTERFACES_SITE_TOKEN").filter(|s| s.len() >= 32);
     let trusted_proxies =
         rate_limit::networks(&setting("TRUSTED_PROXY_NETWORKS").unwrap_or_default())?;
-    let limiter = rate_limit::Limiter::new(
-        app.db.clone(),
-        trusted_proxies,
-        developer_proxy_ip,
-        site_token,
-    );
+    let limiter = rate_limit::Limiter::new(app.db.clone(), trusted_proxies, site_token);
     let signal = health::signal()?;
     tokio::spawn(recovery::run(app.clone()));
     tokio::spawn(uploads::sweep_loop(app.clone()));

@@ -24,7 +24,6 @@ deployment's secret/configuration manager:
 | `TRUSTED_PROXY_NETWORKS` | Networks of the proxies in front, separated by commas. Only they may name the visitor in `X-Forwarded-For`. Empty: nobody. |
 | `INTERFACES_BIND` | Listener, default `0.0.0.0:8080`. |
 | `INTERFACES_ALLOW_LOCAL_URLS` | Leave unset in production; only `true` enables local listing URLs in fixture stacks. |
-| `INTERFACES_DEVELOPER_PROXY_IP` | Optional: one fixed address that may make 12,000 requests a minute. Developer runs on Vercel, which has no fixed address, so it can't use this. |
 | `INTERFACES_SITE_TOKEN` | Optional secret of at least 32 characters, shared with the public catalog and the Developer site on Vercel. A request that carries it is counted against the visitor it names. |
 | `INTERFACES_CELLS_LINK_TOKEN` | Optional secret of at least 32 characters for the Cell routes. Unset or shorter: those routes are off. |
 | `INTERFACES_UPLOAD_QUOTA_BYTES` | Total committed and reserved upload bytes, default 10 GiB; minimum 512 MiB. |
@@ -39,8 +38,7 @@ validates it with the official Accounts client and live userinfo. The public
 catalog does not receive management credentials.
 
 A visitor may make 120 requests per minute. Callers on the same machine without
-`X-Forwarded-For`, and the address in `INTERFACES_DEVELOPER_PROXY_IP`, may make
-12,000. PostgreSQL counts over all servers. Each server counts
+`X-Forwarded-For` may make 12,000. PostgreSQL counts over all servers. Each server counts
 in memory first, and this count alone applies while the database can't count.
 The visitor is the last address in `X-Forwarded-For` that is not in
 `TRUSTED_PROXY_NETWORKS`; the proxy must add the address it sees to the end of

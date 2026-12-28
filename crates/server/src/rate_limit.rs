@@ -101,8 +101,8 @@ impl Buckets {
                 .retain(|_, bucket| now.duration_since(bucket.started) < WINDOW);
             self.last_prune = now;
         }
-        // Reserve a handful of slots for the configured Developer address and
-        // the local catalog even if anonymous clients fill the public table.
+        // Reserve a handful of slots for callers on this machine even if anonymous clients fill the
+        // public table.
         let capacity = if trusted {
             MAX_CLIENTS + 3
         } else {
@@ -133,17 +133,11 @@ pub struct Limiter {
     buckets: Mutex<Buckets>,
     db: PgPool,
     trusted_proxies: Vec<IpNet>,
-    developer_ip: Option<IpAddr>,
     site_token: Option<String>,
 }
 
 impl Limiter {
-    pub fn new(
-        db: PgPool,
-        trusted_proxies: Vec<IpNet>,
-        developer_ip: Option<IpAddr>,
-        site_token: Option<String>,
-    ) -> Arc<Self> {
+    pub fn new(db: PgPool, trusted_proxies: Vec<IpNet>, site_token: Option<String>) -> Arc<Self> {
         Arc::new(Self {
             buckets: Mutex::new(Buckets {
                 clients: HashMap::new(),
@@ -151,7 +145,6 @@ impl Limiter {
             }),
             db,
             trusted_proxies,
-            developer_ip,
             site_token,
         })
     }
@@ -169,24 +162,14 @@ impl Limiter {
         Some(Client::visitor(Some(visitor.to_canonical())))
     }
 
-    fn is_service(&self, client: Client) -> bool {
-        client.local_service || (client.ip.is_some() && client.ip == self.developer_ip)
-    }
-    fn limit(&self, client: Client) -> u32 {
-        if self.is_service(client) {
-            SERVICE_LIMIT
-        } else {
-            CLIENT_LIMIT
-        }
-    }
-
     async fn allow(&self, client: Client) -> bool {
         self.allow_here(client) && self.allow_everywhere(client).await
     }
 
     /// The first guard: the count in the memory of this server.
     fn allow_here(&self, client: Client) -> bool {
-        let (service, limit) = (self.is_service(client), self.limit(client));
+        let service = client.local_service;
+        let limit = if service { SERVICE_LIMIT } else { CLIENT_LIMIT };
         self.buckets
             .lock()
             .map(|mut buckets| buckets.allow(client, limit, Instant::now(), service))
@@ -200,7 +183,7 @@ impl Limiter {
             return true;
         }
         let name = client.ip.map_or("unknown".into(), |ip| ip.to_string());
-        let limit = self.limit(client) as i32;
+        let limit = CLIENT_LIMIT as i32;
         let count = sqlx::query_scalar::<_, i32>(
             "INSERT INTO rate_limits AS r (client,started_at,count) VALUES($1,now(),1)
              ON CONFLICT(client) DO UPDATE SET
@@ -336,8 +319,7 @@ mod tests {
     #[ignore = "requires isolated PostgreSQL; run with deploy/pods/with-services.sh and --ignored"]
     async fn all_servers_count_together_and_go_on_alone_without_the_database() {
         let (app, _, task, admin, name) = crate::tests::setup(0).await;
-        let developer = "198.51.100.7".parse().unwrap();
-        let server = || Limiter::new(app.db.clone(), vec![], Some(developer), None);
+        let server = || Limiter::new(app.db.clone(), vec![], None);
         let (one, two) = (server(), server());
         let visitor = |ip: &str| Client::visitor(Some(ip.parse().unwrap()));
         let ask = async |visitor: Client, times: usize| {
@@ -351,7 +333,6 @@ mod tests {
         assert_eq!(ask(visitor("203.0.113.9"), 130).await, 120);
         assert_eq!(ask(visitor("203.0.113.10"), 10).await, 10);
         assert_eq!(ask(Client::visitor(None), 3).await, 3);
-        assert_eq!(ask(Client::visitor(Some(developer)), 130).await, 130);
         // The first guard: this server alone lets no more than the limit through to the database.
         let flood = visitor("203.0.113.11");
         for _ in 0..500 {
@@ -376,7 +357,7 @@ mod tests {
         .execute(&app.db)
         .await
         .unwrap();
-        assert_eq!(forget(&app.db).await.unwrap(), 4);
+        assert_eq!(forget(&app.db).await.unwrap(), 3);
         // The table is gone, as if the database had a fault: each server counts alone.
         sqlx::query("DROP TABLE rate_limits")
             .execute(&app.db)
@@ -452,14 +433,14 @@ mod tests {
             headers
         };
         let db = PgPool::connect_lazy("postgres://unused@127.0.0.1:1/unused").unwrap();
-        let limiter = Limiter::new(db.clone(), vec![], None, Some(secret.into()));
+        let limiter = Limiter::new(db.clone(), vec![], Some(secret.into()));
         let named = limiter.visitor(&request(secret, "203.0.113.9")).unwrap();
         assert_eq!(named.ip, Some("203.0.113.9".parse().unwrap()));
         assert!(!named.local_service);
         assert_eq!(limiter.visitor(&request("wrong", "203.0.113.9")), None);
         assert_eq!(limiter.visitor(&request(secret, "unknown")), None);
         assert_eq!(limiter.visitor(&HeaderMap::new()), None);
-        let without = Limiter::new(db, vec![], None, None);
+        let without = Limiter::new(db, vec![], None);
         assert_eq!(without.visitor(&request("", "203.0.113.9")), None);
     }
 }

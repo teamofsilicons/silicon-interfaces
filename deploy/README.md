@@ -74,10 +74,6 @@ coordinated.
    Set `INTERFACES_SITE_TOKEN` (32–512 URL-safe characters, different from every
    other value) to the same value as in the Vercel projects of the pages and of
    Developer, so the backend counts their visitors separately.
-   `INTERFACES_DEVELOPER_PROXY_IP` is the one address that may make 12,000 requests
-   a minute. The installer sets `3.138.98.112` when the secret has none. Developer
-   runs on Vercel, which has no fixed address, so set an address of our own here,
-   never one that somebody else could get.
    Generate and transfer values privately, never in command arguments, logs or
    checked-in files. Preserve the seal key and its secret version independently
    of registry backups; replacing it prevents recovery of encrypted receipts.
