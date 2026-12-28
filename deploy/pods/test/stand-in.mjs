@@ -124,14 +124,14 @@ const notes = {}; // what bash answered to the test program
 
 function accounts(req, path, query, body) {
   const key = req.headers["idempotency-key"];
-  if (path === "/.well-known/openid-configuration") return { issuer: ISSUER, authorization_endpoint: `${ISSUER}/authorize`, token_endpoint: `${ISSUER}/oauth/token`, jwks_uri: `${ISSUER}/.well-known/jwks.json` };
+  if (path === "/.well-known/openid-configuration") return { issuer: ISSUER, authorization_endpoint: `${ISSUER}/authorize`, token_endpoint: `${ISSUER}/v1/oauth/token`, jwks_uri: `${ISSUER}/.well-known/jwks.json` };
   if (path === "/.well-known/jwks.json") return { keys: [{ ...ours.publicKey.export({ format: "jwk" }), kid: "one", use: "sig", alg: "EdDSA" }] };
-  if (path === "/userinfo") {
+  if (path === "/v1/userinfo") {
     const p = signedIn(req, APPS);
     if (!p) throw new Refused(401, "invalid_token");
     return { uuid: p.uuid, sub: p.uuid, id: p.id, kind: p.kind, display_name: p.display_name, pfp_url: p.pfp_url };
   }
-  const inside = path.match(/^\/internal\/interfaces\/(.+)$/)?.[1];
+  const inside = path.match(/^\/v1\/internal\/interfaces\/(.+)$/)?.[1];
   if (!inside) return;
   if (req.headers.authorization !== `Bearer ${INTERNAL}`) throw new Refused(401, "invalid_internal_token");
   const [what, id] = inside.split("/").map(decodeURIComponent);
@@ -146,7 +146,7 @@ function accounts(req, path, query, body) {
   if (id === "requests") return req.method === "POST" ? askTier(what, body) : { requests: tiers.filter((t) => t.interface_id === what && t.actor_uuid === query.get("actor_uuid")) };
 }
 function organizations(req, path, body) {
-  const [, aud, rest] = path.match(/^\/integrations\/([^/]+)\/(.+)$/) ?? [];
+  const [, aud, rest] = path.match(/^\/v1\/integrations\/([^/]+)\/(.+)$/) ?? [];
   if (!aud) return;
   const p = signedIn(req, aud);
   if (!p) throw new Refused(401, "invalid_token");

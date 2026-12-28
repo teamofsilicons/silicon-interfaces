@@ -103,13 +103,13 @@ pub(crate) async fn setup(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let router = Router::new()
-        .route("/internal/interfaces/sync", post(sync))
+        .route("/v1/internal/interfaces/sync", post(sync))
         .route(
-            "/internal/interfaces/sync/reconcile",
+            "/v1/internal/interfaces/sync/reconcile",
             post(reconcile_sync),
         )
         .route(
-            "/internal/interfaces/sync/ack",
+            "/v1/internal/interfaces/sync/ack",
             post(async || Json(json!({"ok":true}))),
         )
         .with_state(mock.clone());

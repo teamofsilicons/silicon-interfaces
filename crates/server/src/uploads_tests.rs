@@ -10,7 +10,7 @@ use bytes::Bytes;
 use futures_util::stream;
 use std::time::Duration;
 
-const NEEDS: &str = "/interfaces/recovery-fixture/uploads";
+const NEEDS: &str = "/v1/interfaces/recovery-fixture/uploads";
 
 pub(crate) struct Site {
     pub app: App,

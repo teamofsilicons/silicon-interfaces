@@ -18,14 +18,14 @@ pub(crate) fn object(upload_id: Uuid, attempt: Uuid) -> String {
 pub fn routes() -> Router<App> {
     Router::new()
         .route(
-            "/interfaces/{id}/uploads",
+            "/v1/interfaces/{id}/uploads",
             get(list).post(upload).layer(DefaultBodyLimit::disable()),
         )
-        .route("/interfaces/{id}/uploads/{upload}", get(download))
+        .route("/v1/interfaces/{id}/uploads/{upload}", get(download))
 }
 pub fn url(app: &App, id: &str, upload: Uuid) -> String {
     format!(
-        "{}/interfaces/{id}/uploads/{upload}",
+        "{}/v1/interfaces/{id}/uploads/{upload}",
         app.config.public_url.trim_end_matches('/')
     )
 }

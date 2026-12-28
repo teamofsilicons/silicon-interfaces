@@ -35,14 +35,14 @@ There is no OpenAPI file. `silicon-interfaces request --help` lists every addres
 | `GET /healthz` | Says that the program runs. It asks nobody |
 | `GET /readyz` | Says whether this server can work: the database answers and is up to date, and the server is not stopping |
 | `GET /health/ready` | Older address: says whether the database answers |
-| `GET /interfaces`, `GET /interfaces/{id}` | Published interfaces; no sign-in needed. `?mine=true` lists your own |
-| `POST /interfaces`, `PATCH` and `DELETE /interfaces/{id}` | Create, change, delete. `/restore` works for 30 days |
-| `POST /interfaces/{id}/publish`, `/unpublish` | Show or hide it; `/readiness` says what is missing |
-| `POST /interfaces/{id}/uploads`, `/releases` | Add a file, then a release made of files |
-| `GET /interfaces/{id}/uploads/{upload}` | The file. Public only when a published listing uses it |
-| `/interfaces/{id}/invites`, `/invites/{id}/accept`, `/decline` | Co-creators |
-| `POST /interfaces/{id}/rotate-secret` | A new secret, shown once |
-| `GET /me`, `GET /organizations` | Who you are and what you may create |
+| `GET /v1/interfaces`, `GET /v1/interfaces/{id}` | Published interfaces; no sign-in needed. `?mine=true` lists your own |
+| `POST /v1/interfaces`, `PATCH` and `DELETE /v1/interfaces/{id}` | Create, change, delete. `/restore` works for 30 days |
+| `POST /v1/interfaces/{id}/publish`, `/unpublish` | Show or hide it; `/readiness` says what is missing |
+| `POST /v1/interfaces/{id}/uploads`, `/releases` | Add a file, then a release made of files |
+| `GET /v1/interfaces/{id}/uploads/{upload}` | The file. Public only when a published listing uses it |
+| `/v1/interfaces/{id}/invites`, `/v1/invites/{id}/accept`, `/decline` | Co-creators |
+| `POST /v1/interfaces/{id}/rotate-secret` | A new secret, shown once |
+| `GET /v1/me`, `GET /v1/organizations` | Who you are and what you may create |
 
 ## Run and test
 

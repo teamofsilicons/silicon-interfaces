@@ -58,4 +58,4 @@ elif args.command=='api':
 elif args.command=='site':
     start('site',['node','server.mjs'],ROOT/'web',{'PORT':'8671','SILICON_DEVELOPERS_URL':'http://localhost:8765'},'http://localhost:8671')
 else:
-    for name,url in [('accounts','http://localhost:8760/meta'),('developer','http://localhost:8765'),('interfaces','http://localhost:8670/health/ready'),('site','http://localhost:8671')]:print(name+': '+('healthy' if healthy(url) else 'not ready'))
+    for name,url in [('accounts','http://localhost:8760/v1/meta'),('developer','http://localhost:8765'),('interfaces','http://localhost:8670/health/ready'),('site','http://localhost:8671')]:print(name+': '+('healthy' if healthy(url) else 'not ready'))

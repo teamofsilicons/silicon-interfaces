@@ -27,5 +27,5 @@ It stores nothing.
 
 ## Things that surprise people
 
-- Paths are given without `/`; the client adds it.
+- Paths are given without `/v1/`; the client adds it.
 - It does not retry. To retry a change safely, send the same `Idempotency-Key` again.
