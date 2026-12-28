@@ -81,7 +81,7 @@ ROUTES (PATH may omit /v1/; ID is an interface_id; writes take a JSON --body)
   PUT    /v1/interfaces/ID/organization-access   {\"revision\":N,\"access\":{...}}
   DELETE /v1/interfaces/ID/organization-authors/ORG   {\"revision\":N}
   GET    /v1/organizations                   Your organization publishing context
-  GET    /v1/people                          Invitation counts
+  GET    /v1/people                          People you exchanged invitations with, and how often
   POST   /v1/interfaces/ID/resume            Finish an interrupted change
 
 Writes are sent with an Idempotency-Key. When an outcome is unknown, retry with the printed key.";
