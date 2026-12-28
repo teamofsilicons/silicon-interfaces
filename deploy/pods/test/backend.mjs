@@ -54,7 +54,7 @@ await part("The encrypted connection to the database", async () => {
 });
 
 await part("Health", async () => {
-  for (const path of ["/healthz", "/readyz", "/health/ready"]) answers(`GET ${path}`, await call("GET", path), 200);
+  for (const path of ["/health", "/healthz", "/readyz", "/health/ready"]) answers(`GET ${path}`, await call("GET", path), 200);
   await withFaults([{ path: ".", mode: "down" }], async () => {
     answers("Accounts and Organizations are down: /readyz stays good", await call("GET", "/readyz"), 200);
     answers("... and so does the public catalog", await call("GET", "/v1/interfaces"), 200);
