@@ -55,7 +55,7 @@ An address is taken from its flag (--accounts-backend-url), else the environment
 has its own saved sign-in, and a token is only ever sent to the backends it was made for.";
 
 const ROUTES: &str = "\
-ROUTES (PATH may omit /; ID is an interface_id; writes take a JSON --body)
+ROUTES (PATH may omit /v1/; ID is an interface_id; writes take a JSON --body)
   GET    /v1/me                              Your account, creation eligibility and pending invitations
   GET    /v1/interfaces?q=TEXT               Search published interfaces (&limit, &offset)
   GET    /v1/interfaces?mine=true            Interfaces you manage (&deleted=true: recoverable ones)
@@ -531,7 +531,7 @@ fn plan(command: &Command) -> anyhow::Result<Option<Call>> {
             let method = Method::from_bytes(method.to_ascii_uppercase().as_bytes())
                 .context("Use GET, POST, PATCH, PUT or DELETE.")?;
             let path = path.trim_start_matches('/');
-            let path = path.strip_prefix("").unwrap_or(path).to_owned();
+            let path = path.strip_prefix("v1/").unwrap_or(path).to_owned();
             call(method, path, body.read()?, Required)
         }
     }))

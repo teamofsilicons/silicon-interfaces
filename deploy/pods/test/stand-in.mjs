@@ -131,7 +131,7 @@ function accounts(req, path, query, body) {
     if (!p) throw new Refused(401, "invalid_token");
     return { uuid: p.uuid, sub: p.uuid, id: p.id, kind: p.kind, display_name: p.display_name, pfp_url: p.pfp_url };
   }
-  const inside = path.match(/^\/internal\/interfaces\/(.+)$/)?.[1];
+  const inside = path.match(/^\/v1\/internal\/interfaces\/(.+)$/)?.[1];
   if (!inside) return;
   if (req.headers.authorization !== `Bearer ${INTERNAL}`) throw new Refused(401, "invalid_internal_token");
   const [what, id] = inside.split("/").map(decodeURIComponent);
@@ -146,7 +146,7 @@ function accounts(req, path, query, body) {
   if (id === "requests") return req.method === "POST" ? askTier(what, body) : { requests: tiers.filter((t) => t.interface_id === what && t.actor_uuid === query.get("actor_uuid")) };
 }
 function organizations(req, path, body) {
-  const [, aud, rest] = path.match(/^\/integrations\/([^/]+)\/(.+)$/) ?? [];
+  const [, aud, rest] = path.match(/^\/v1\/integrations\/([^/]+)\/(.+)$/) ?? [];
   if (!aud) return;
   const p = signedIn(req, aud);
   if (!p) throw new Refused(401, "invalid_token");

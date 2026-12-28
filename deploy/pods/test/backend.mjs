@@ -476,13 +476,13 @@ await part("Accounts is down, slow or answers nonsense", async () => {
 await part("Every route: without sign-in, with somebody else's, and with wrong input", async () => {
   const body = { revision: 1, interface_id: "first", target: "c:tomas", name: "x", version: "1", assets: [], access: {}, kind: "verified", reason: "x" };
   const expired = { token: await token("mira", "expired") };
-  const open = [/^\/health/, /^\/readyz$/, /\/availability\//, /^\/internal\/cells\//]; // no person needed
+  const open = [/^\/health/, /^\/readyz$/, /\/availability\//, /^\/v1\/internal\/cells\//]; // no person needed
   for (const { method, path } of routes.filter((r) => !open.some((o) => o.test(r.path)))) {
     const place = path.replace("{org}", "southwind").replace("{upload}", "00000000-0000-4000-8000-999999999999").replace("/invites/{id}", "/invites/00000000-0000-4000-8000-999999999999").replace("{id}", "first") + (path.endsWith("/uploads") ? "?category=release" : "");
     const headers = { "x-filename": "x", "x-cells-service-authorization": `Bearer ${process.env.INTERFACES_CELLS_LINK_TOKEN}` };
     const more = { headers, ...(method !== "GET" && { body }) };
     const [none, old] = [await call(method, place, more), await call(method, place, { ...more, as: expired })];
-    const publicRead = method === "GET" && /^\/interfaces(\/\{id\})?$/.test(path);
+    const publicRead = method === "GET" && /^\/v1\/interfaces(\/\{id\})?$/.test(path);
     check(`${method} ${path}: ${publicRead ? "a visitor sees only what is public, and" : "no sign-in and"} an expired one is refused`, [none.status, old.status], [publicRead ? (path.endsWith("}") ? 404 : 200) : 401, 401]);
   }
   // [method, path, why one of the three doesn't exist]. Everything else has to have all.

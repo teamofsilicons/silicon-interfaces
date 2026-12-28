@@ -54,7 +54,7 @@ async fn only_links_that_start_with_an_old_address_change() {
     let mut app = app(db, "https://backend.accounts.example.com/").await;
     Arc::get_mut(&mut app.config).unwrap().public_url = "https://files.example.com/".into();
     let new = [
-        "https://files.example.com/",
+        "https://files.example.com/v1/",
         "https://backend.accounts.example.com/v1/photos/",
     ];
     let current = |v: Value| app.config.current_links(v);
@@ -103,7 +103,7 @@ async fn saved_rows_with_old_links_are_shown_with_new_ones_and_never_rewritten()
     let (mut app, origin, accounts) = signin::accounts(&key, stand_in.db.clone()).await;
     Arc::get_mut(&mut app.config).unwrap().public_url = BACKEND.into();
     let photos = format!("{origin}/v1/photos/");
-    let new = [&*format!("{BACKEND}/"), &photos];
+    let new = [&*format!("{BACKEND}/v1/"), &photos];
     let me = signin::UUID;
 
     let mut deleted = listing("deleted", me, OLD);
@@ -320,7 +320,7 @@ async fn a_waiting_save_reaches_accounts_as_it_was_saved_and_is_shown_with_new_l
     *mock.last_sync.lock().await = Value::Null;
 
     let photos = format!("{}/v1/photos/", app.config.accounts_url);
-    let new = [&*format!("{BACKEND}/"), &photos];
+    let new = [&*format!("{BACKEND}/v1/"), &photos];
     let wanted: Interface = serde_json::from_value(listing("listed", &creator.uuid, new)).unwrap();
     let wanted = serde_json::to_value(wanted).unwrap();
     let finished = registry::resume_operation(&app, &creator, "listed", "resume-key")
