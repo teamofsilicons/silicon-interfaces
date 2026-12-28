@@ -32,7 +32,7 @@ There is no OpenAPI file. `silicon-interfaces request --help` lists every addres
 
 | Address | What it does |
 | --- | --- |
-| `GET /healthz` | Says that the program runs. It asks nobody |
+| `GET /healthz`, `GET /health` | Says that the program runs. It asks nobody |
 | `GET /readyz` | Says whether this server can work: the database answers and is up to date, and the server is not stopping |
 | `GET /health/ready` | Older address: says whether the database answers |
 | `GET /v1/interfaces`, `GET /v1/interfaces/{id}` | Published interfaces; no sign-in needed. `?mine=true` lists your own |

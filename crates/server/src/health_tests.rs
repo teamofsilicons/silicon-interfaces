@@ -26,6 +26,7 @@ async fn it_refuses_work_until_the_database_is_current() {
     let (url, server) = start(&app).await;
     let old = json!({"status":"database_needs_migrate"});
     assert_eq!(ask(&url, "/healthz").await, (200, json!({"status":"ok"})));
+    assert_eq!(ask(&url, "/health").await, (200, json!({"status":"ok"})));
     assert_eq!(ask(&url, "/readyz").await, (503, old));
     let (status, body) = ask(&url, "/v1/interfaces").await;
     assert_eq!((status, &body["error"]["code"]), (503, &json!("not_ready")));
