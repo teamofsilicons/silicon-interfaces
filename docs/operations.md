@@ -49,7 +49,7 @@ The backend serves no pages. The catalog runs on Vercel, or anywhere with
 Node 20+ using `node web/server.mjs`; see [the catalog guide](../web/README.md).
 Terminate the backend's public HTTPS at the deployment's reverse proxy and allow the intended upload sizes (10 MiB images, 512 MiB releases).
 
-Public `GET /interfaces` returns published entries only, in updated order,
+Public `GET /v1/interfaces` returns published entries only, in updated order,
 with optional `q`, `limit` (1–100, default 50) and `offset` (0–100000). Its
 `pagination` object contains `limit`, `offset` and `has_more`. Clients which
 previously assumed an unbounded response must request subsequent pages. The CLI

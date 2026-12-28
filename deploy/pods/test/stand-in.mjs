@@ -124,9 +124,9 @@ const notes = {}; // what bash answered to the test program
 
 function accounts(req, path, query, body) {
   const key = req.headers["idempotency-key"];
-  if (path === "/.well-known/openid-configuration") return { issuer: ISSUER, authorization_endpoint: `${ISSUER}/authorize`, token_endpoint: `${ISSUER}/oauth/token`, jwks_uri: `${ISSUER}/.well-known/jwks.json` };
+  if (path === "/.well-known/openid-configuration") return { issuer: ISSUER, authorization_endpoint: `${ISSUER}/authorize`, token_endpoint: `${ISSUER}/v1/oauth/token`, jwks_uri: `${ISSUER}/.well-known/jwks.json` };
   if (path === "/.well-known/jwks.json") return { keys: [{ ...ours.publicKey.export({ format: "jwk" }), kid: "one", use: "sig", alg: "EdDSA" }] };
-  if (path === "/userinfo") {
+  if (path === "/v1/userinfo") {
     const p = signedIn(req, APPS);
     if (!p) throw new Refused(401, "invalid_token");
     return { uuid: p.uuid, sub: p.uuid, id: p.id, kind: p.kind, display_name: p.display_name, pfp_url: p.pfp_url };

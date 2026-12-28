@@ -1,11 +1,11 @@
 use super::*;
 pub fn routes() -> Router<App> {
     Router::new()
-        .route("/people", get(people))
-        .route("/interfaces/{id}/invites", get(list).post(invite))
-        .route("/invites/{id}/accept", post(accept))
-        .route("/invites/{id}/decline", post(decline))
-        .route("/interfaces/{id}/leave", post(leave))
+        .route("/v1/people", get(people))
+        .route("/v1/interfaces/{id}/invites", get(list).post(invite))
+        .route("/v1/invites/{id}/accept", post(accept))
+        .route("/v1/invites/{id}/decline", post(decline))
+        .route("/v1/interfaces/{id}/leave", post(leave))
 }
 async fn list(
     State(app): State<App>,

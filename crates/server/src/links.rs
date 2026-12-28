@@ -13,7 +13,7 @@ impl Config {
         } else {
             (
                 &self.accounts_url,
-                "/photos/",
+                "/v1/photos/",
                 link.strip_prefix(OLD_PHOTOS)?,
             )
         };

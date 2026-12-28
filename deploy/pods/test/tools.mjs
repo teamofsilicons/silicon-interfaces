@@ -111,7 +111,7 @@ export async function call(method, path, { as, body, raw, key, headers = {}, cop
 }
 /** A file for `POST /uploads`: its name goes in a header, percent-encoded. */
 export const upload = (id, bytes, { name = "file.bin", type = "application/octet-stream", category = "release", headers, ...more } = {}) =>
-  call("POST", `/interfaces/${id}/uploads?category=${category}`, { raw: bytes, ...more, headers: { "content-type": type, "x-filename": encodeURIComponent(name), ...headers } });
+  call("POST", `/v1/interfaces/${id}/uploads?category=${category}`, { raw: bytes, ...more, headers: { "content-type": type, "x-filename": encodeURIComponent(name), ...headers } });
 /** The path of an address that the server gave out. */
 export const pathOf = (url) => new URL(url).pathname;
 

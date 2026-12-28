@@ -191,14 +191,14 @@ export async function handle(req,res, limiter=rateLimit, peer=req.socket.remoteA
     try {
       const params = new URLSearchParams({limit:String(limit),offset:String(offset)});
       if (query) params.set('q',query);
-      const result = await requestApi(backend,`/interfaces?${params}`,visitor);
+      const result = await requestApi(backend,`/v1/interfaces?${params}`,visitor);
       if (result.status !== 200 || !Array.isArray(result.body?.interfaces)) throw new Error('Invalid catalog response');
       html = renderCatalog(result.body.interfaces,query,false,{limit,offset,has_more:result.body?.pagination?.has_more === true});
     } catch {status=503;html=renderCatalog([],query,true,{limit,offset,has_more:false});}
   } else if (/^\/interfaces\/[a-z0-9_-]{3,60}\/?$/.test(url.pathname)) {
     const id = url.pathname.split('/')[2];
     try {
-      const result = await requestApi(backend,`/interfaces/${encodeURIComponent(id)}`,visitor);
+      const result = await requestApi(backend,`/v1/interfaces/${encodeURIComponent(id)}`,visitor);
       if (result.status === 404) {status=404;html=messagePage('Interface not found','This interface is not available in the public catalog.');}
       else if (!result.body?.interface || result.body.interface.interface_id !== id || result.body.interface.published !== true) throw new Error('Invalid interface response');
       else html=renderDetail(result.body.interface);

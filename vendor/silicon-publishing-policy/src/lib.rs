@@ -269,7 +269,7 @@ pub async fn lookup_publisher(
         .build()
         .map_err(|_| "Organizations is unavailable.")?;
     let mut response = client
-        .get(format!("{base}/integrations/{audience}/publishers/{id}"))
+        .get(format!("{base}/v1/integrations/{audience}/publishers/{id}"))
         .bearer_auth(token)
         .send()
         .await
@@ -409,7 +409,7 @@ pub async fn fetch(
         .map_err(|_| "Organizations is unavailable.")?;
     let response = http
         .get(format!(
-            "{}/integrations/{audience}/publishing",
+            "{}/v1/integrations/{audience}/publishing",
             base.trim_end_matches('/')
         ))
         .bearer_auth(token)
@@ -595,7 +595,7 @@ pub async fn fetch_service(
         .map_err(|_| "Organizations is unavailable.")?;
     let response = http
         .get(format!(
-            "{}/integrations/{service}/publishing/accounts/{account}",
+            "{}/v1/integrations/{service}/publishing/accounts/{account}",
             base.trim_end_matches('/')
         ))
         .basic_auth(service, Some(secret))

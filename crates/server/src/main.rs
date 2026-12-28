@@ -230,7 +230,7 @@ async fn internal(
         .request(
             method,
             format!(
-                "{}/internal/interfaces{}",
+                "{}/v1/internal/interfaces{}",
                 app.config.accounts_url.trim_end_matches('/'),
                 path
             ),
