@@ -487,7 +487,7 @@ await part("Every route: without sign-in, with somebody else's, and with wrong i
   }
   // [method, path, why one of the three doesn't exist]. Everything else has to have all.
   const without = {
-    "GET /healthz": "all", "GET /readyz": "all", "GET /health/ready": "all", "GET /v1/interfaces/availability/{id}": "all",
+    "GET /health": "all", "GET /healthz": "all", "GET /readyz": "all", "GET /health/ready": "all", "GET /v1/interfaces/availability/{id}": "all",
     "GET /v1/me": "stranger wrong", "GET /v1/organizations": "stranger wrong", "GET /v1/people": "stranger wrong", // only about oneself
     "GET /v1/interfaces": "none stranger", "POST /v1/interfaces": "stranger", "GET /v1/interfaces/{id}": "none",
     "GET /v1/interfaces/{id}/readiness": "wrong", "GET /v1/interfaces/{id}/history": "wrong", "GET /v1/interfaces/{id}/requests": "wrong",
