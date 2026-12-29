@@ -3,7 +3,7 @@
 import base64,json,os,secrets,urllib.request,urllib.error,urllib.parse,uuid
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
-A='http://localhost:8760'; I='http://localhost:8670'; P='http://localhost:8766'
+A='http://localhost:8759'; I='http://localhost:8670'; P='http://localhost:8766'
 results=[]
 service_secret=None
 def request(base,path,body=None,token=None,key=None,method=None,raw=None,extra=None):

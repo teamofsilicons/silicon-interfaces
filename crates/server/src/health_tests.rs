@@ -7,7 +7,7 @@ use std::time::Duration;
 async fn start(app: &App) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let limiter = rate_limit::Limiter::new(app.db.clone(), vec![], None, None);
+    let limiter = rate_limit::Limiter::new(app.db.clone(), vec![], None);
     let service =
         routes(app.clone(), limiter).into_make_service_with_connect_info::<std::net::SocketAddr>();
     let task = tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
@@ -26,6 +26,7 @@ async fn it_refuses_work_until_the_database_is_current() {
     let (url, server) = start(&app).await;
     let old = json!({"status":"database_needs_migrate"});
     assert_eq!(ask(&url, "/healthz").await, (200, json!({"status":"ok"})));
+    assert_eq!(ask(&url, "/health").await, (200, json!({"status":"ok"})));
     assert_eq!(ask(&url, "/readyz").await, (503, old));
     let (status, body) = ask(&url, "/v1/interfaces").await;
     assert_eq!((status, &body["error"]["code"]), (503, &json!("not_ready")));

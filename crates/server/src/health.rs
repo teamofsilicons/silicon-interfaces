@@ -86,6 +86,8 @@ pub fn routes() -> Router<App> {
     Router::new()
         // Asks nobody, so a slow neighbour never makes this server look dead.
         .route("/healthz", get(async || Json(json!({"status":"ok"}))))
+        // The same answer for people and tools. No counts: it is public.
+        .route("/health", get(async || Json(json!({"status":"ok"}))))
         .route("/readyz", get(ready))
 }
 

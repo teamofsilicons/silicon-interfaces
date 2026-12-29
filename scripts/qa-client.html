@@ -3,7 +3,7 @@
 <h1>Interfaces acceptance client</h1><p>This local test client verifies the real Accounts authorization flow and calls the target app APIs. It does not show tokens.</p>
 <label>Interface ID <input id="interface" value="potato-e2e"></label><button id="signin">Sign in</button><button id="refresh" disabled>Renew app access</button><button id="inspect" disabled>Inspect session</button><button id="probe" disabled>Call target app APIs</button><button id="logout" disabled>Sign out</button><pre id="status">Ready to sign in.</pre>
 <script type="module">
-const A='http://localhost:8760',redirect='http://localhost:8672/callback';
+const A='http://localhost:8759',PAGES='http://localhost:8760',redirect='http://localhost:8672/callback';
 const out=document.querySelector('#status'), id=document.querySelector('#interface');let session=null,pending=null;
 const b64=b=>btoa(String.fromCharCode(...new Uint8Array(b))).replaceAll('+','-').replaceAll('/','_').replaceAll('=','');
 function display(value){out.textContent=typeof value==='string'?value:JSON.stringify(value,null,2);}
@@ -16,7 +16,7 @@ async function post(path,body,key=crypto.randomUUID()){
 document.querySelector('#signin').onclick=async()=>{
  const verifier=b64(crypto.getRandomValues(new Uint8Array(32))),state=crypto.randomUUID();const challenge=b64(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(verifier)));
  sessionStorage.setItem('interface-qa-flow',JSON.stringify({verifier,state,interface_id:id.value,key:crypto.randomUUID()}));
- location.href=A+'/interface-authorize?'+new URLSearchParams({interface_id:id.value,redirect_uri:redirect,state,code_challenge:challenge,code_challenge_method:'S256'});
+ location.href=PAGES+'/interface-authorize?'+new URLSearchParams({interface_id:id.value,redirect_uri:redirect,state,code_challenge:challenge,code_challenge_method:'S256'});
 };
 document.querySelector('#refresh').onclick=async()=>{try{pending??={key:crypto.randomUUID(),token:session.refresh_token};session=await post('/v1/interface-auth/token',{interface_id:id.value,grant_type:'refresh_token',refresh_token:pending.token},pending.key);pending=null;display(summary(session));controls();}catch(e){display(e.message)}};
 document.querySelector('#inspect').onclick=async()=>{try{display(await post('/v1/interface-auth/introspect',{interface_id:id.value,refresh_token:session.refresh_token}));}catch(e){display(e.message)}};

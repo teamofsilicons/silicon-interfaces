@@ -1,6 +1,6 @@
 # Silicon Interfaces public catalog
 
-Last updated: 2026-12-26
+Last updated: 2026-12-29
 
 ## What this is
 
@@ -60,7 +60,10 @@ return absolute file addresses that visitors can reach.
 
 The pages run on Vercel at `interfaces.teamofsilicons.com`. Create the project
 with `web` as its root directory; `vercel.json` has the rest. Vercel serves the
-files in `public/` and runs `api/index.mjs` for every page.
+files in `public/` and runs `api/index.mjs` for every page. It builds the branch
+`website`. The run of a merge to `main` ([`backend.yml`](../.github/workflows/backend.yml))
+moves that branch once the new backend is ready, and moves it back if the backend
+then fails its 15-minute watch. Nobody pushes to `website` by hand.
 
 Set `INTERFACES_SITE_TOKEN` in the project to the same random value (32–512
 URL-safe characters) as in the backend's runtime secret. All visitors reach the

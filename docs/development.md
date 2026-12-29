@@ -24,6 +24,7 @@ The launcher retains private generated service credentials under ignored `.dev/`
 | Developer portal | http://localhost:8765 |
 | Apps API | http://localhost:8766 |
 | Interfaces API | http://localhost:8670 |
+| Organizations API, if you run it | http://localhost:8660 |
 | Interfaces catalog | http://localhost:8671 |
 
 The catalog's `SILICON_DEVELOPERS_URL` can point at the local developer portal. Its production default remains `https://developers.teamofsilicons.com`.

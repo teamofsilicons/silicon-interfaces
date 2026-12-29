@@ -47,7 +47,4 @@ Each package ran its first four commands on its own system, and Silicon Apps ran
 
 ## Next release
 
-1. Raise the version in `Cargo.toml` and push a tag like `cli-v0.3.0` on the commit. [`cli.yml`](../.github/workflows/cli.yml) builds five packages, runs the first commands of each and publishes nothing.
-2. Try one from its file in an empty folder with the real servers.
-3. `silicon-apps upload` each package, then `silicon-apps release`. That is a test release. Install it with `silicon-apps install 'silicon-interfaces>dev'` and try an update from the last version.
-4. `silicon-apps promote` makes it public. Install it once more in an empty folder.
+A new version is part of an ordinary release. Raise the version and write its notes; a push to `staging` then builds and starts every package, and after a merge to `main`, once the backend was watched for 15 minutes, exactly these files are published. [`deploy/packages.toml`](../deploy/packages.toml) says what that is, and [DEPLOYS.md](https://github.com/teamofsilicons/silicon-infrastructure/blob/main/DEPLOYS.md#packages) how it works and what to do when it stops. The version is in the root `Cargo.toml`, the notes in `release-notes/VERSION.md`: people read that file as it is.

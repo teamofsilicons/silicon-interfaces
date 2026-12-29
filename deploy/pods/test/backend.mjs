@@ -54,7 +54,7 @@ await part("The encrypted connection to the database", async () => {
 });
 
 await part("Health", async () => {
-  for (const path of ["/healthz", "/readyz", "/health/ready"]) answers(`GET ${path}`, await call("GET", path), 200);
+  for (const path of ["/health", "/healthz", "/readyz", "/health/ready"]) answers(`GET ${path}`, await call("GET", path), 200);
   await withFaults([{ path: ".", mode: "down" }], async () => {
     answers("Accounts and Organizations are down: /readyz stays good", await call("GET", "/readyz"), 200);
     answers("... and so does the public catalog", await call("GET", "/v1/interfaces"), 200);
@@ -487,7 +487,7 @@ await part("Every route: without sign-in, with somebody else's, and with wrong i
   }
   // [method, path, why one of the three doesn't exist]. Everything else has to have all.
   const without = {
-    "GET /healthz": "all", "GET /readyz": "all", "GET /health/ready": "all", "GET /v1/interfaces/availability/{id}": "all",
+    "GET /health": "all", "GET /healthz": "all", "GET /readyz": "all", "GET /health/ready": "all", "GET /v1/interfaces/availability/{id}": "all",
     "GET /v1/me": "stranger wrong", "GET /v1/organizations": "stranger wrong", "GET /v1/people": "stranger wrong", // only about oneself
     "GET /v1/interfaces": "none stranger", "POST /v1/interfaces": "stranger", "GET /v1/interfaces/{id}": "none",
     "GET /v1/interfaces/{id}/readiness": "wrong", "GET /v1/interfaces/{id}/history": "wrong", "GET /v1/interfaces/{id}/requests": "wrong",

@@ -24,7 +24,7 @@ const localAddresses = new BlockList();
 for (const [subnet,prefix] of [['0.0.0.0',8],['10.0.0.0',8],['127.0.0.0',8],['169.254.0.0',16],['172.16.0.0',12],['192.168.0.0',16],['255.255.255.255',32]]) localAddresses.addSubnet(subnet,prefix,'ipv4');
 for (const [subnet,prefix] of [['::',128],['::1',128],['fc00::',7],['fe80::',10],['::ffff:0:0',96]]) localAddresses.addSubnet(subnet,prefix,'ipv6');
 
-// Caddy overwrites X-Forwarded-For with the single client IP. Never accept it
+// The proxy in front overwrites X-Forwarded-For with the single client IP. Never accept it
 // from non-loopback peers, or accept a chain of addresses from a client.
 export function canonicalIp(value) {
   if (typeof value !== 'string') return null;

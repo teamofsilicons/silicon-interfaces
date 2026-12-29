@@ -1,17 +1,19 @@
 name: Server tests
 
-# All Rust tests and the lints, on the kind of machine the pods run on: for every pull request and every push to main.
-# A pull request that changes nothing here still gets its green result, so that a locked main can wait for "Server".
+# All Rust tests and the lints, on the kind of machine the pods run on: for every pull request into staging and
+# every push to it.
+# A pull request that changes nothing here still gets its green result, so that a locked staging can wait for "Server".
 # backend.yml tests the finished image.
 on:
   pull_request:
+    branches: [staging]
   push:
-    branches: [main]
+    branches: [staging]
 
 permissions:
   contents: read
 
-# Pull requests: a new push stops the older run. main: every push is tested to the end.
+# Pull requests: a new push stops the older run. staging: every push is tested to the end.
 concurrency:
   group: pod-server-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: true

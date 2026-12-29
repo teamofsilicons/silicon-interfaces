@@ -1,19 +1,22 @@
-# Builds the image that the pods run and tests exactly this image with deploy/pods/test.sh: for every pull request, and for
-# every merge to main. A merge goes live only while the variable SILICON_DEPLOYS is `on`. Until then it is built and tested, no more.
+# Builds the image that the pods run and tests exactly this image with deploy/pods/test.sh: for every pull request into staging,
+# and for every push to staging, which also stores the image. A merge of staging into main puts that image live, but only while the
+# variable SILICON_DEPLOYS is `on`.
 # How it works and what to do when it is stuck: DEPLOYS.md in teamofsilicons/silicon-infrastructure.
 # The tests of the server's own code are in pod-server.yml.
 name: Backend
 
 on:
   pull_request:
+    branches: [staging]
   push:
-    branches: [main]
+    branches: [main, staging]
 
 permissions: {}
 
 # Pull requests: only the newest commit is checked. main: one release at a time, and of the waiting ones only the newest stays.
 concurrency:
-  group: backend-${{ github.event_name == 'pull_request' && github.ref || 'main' }}
+  # staging has a queue of its own. In one with main, a push to staging would throw a waiting release away.
+  group: backend-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -24,11 +27,33 @@ jobs:
     uses: teamofsilicons/silicon-infrastructure/.github/workflows/check.yml@main
 
   deploy:
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main')
     permissions:
       contents: read
       id-token: write
-      statuses: read
+      statuses: write
     uses: teamofsilicons/silicon-infrastructure/.github/workflows/deploy.yml@main
     secrets:
       aws_account: ${{ secrets.SILICON_AWS_ACCOUNT }}
+
+  # It waits by itself until the new server is ready, and takes the website back if the server then fails.
+  website:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      actions: read
+      contents: write # moves the branch `website`, and nothing else
+      deployments: read
+    uses: teamofsilicons/silicon-infrastructure/.github/workflows/release-website.yml@main
+    with:
+      paths: web # everything the build reads
+      address: https://interfaces.teamofsilicons.com
+
+  # After the backend was watched, so never together with a backend that fails. If this fails, the backend stays.
+  packages:
+    needs: deploy
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      actions: read # the files that staging kept
+      contents: write # the release on GitHub, and the tag packages-VERSION
+      id-token: write # the sign-in at crates.io and Silicon Accounts, instead of a stored key
+    uses: teamofsilicons/silicon-infrastructure/.github/workflows/publish-packages.yml@main
