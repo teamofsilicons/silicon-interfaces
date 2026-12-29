@@ -47,3 +47,13 @@ jobs:
     with:
       paths: web # everything the build reads
       address: https://interfaces.teamofsilicons.com
+
+  # After the backend was watched, so never together with a backend that fails. If this fails, the backend stays.
+  packages:
+    needs: deploy
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      actions: read # the files that staging kept
+      contents: write # the release on GitHub, and the tag packages-VERSION
+      id-token: write # the sign-in at crates.io and Silicon Accounts, instead of a stored key
+    uses: teamofsilicons/silicon-infrastructure/.github/workflows/publish-packages.yml@main
