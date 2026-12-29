@@ -1,11 +1,12 @@
 name: Command-line tool
 
 # Builds the packages of silicon-interfaces for Silicon Apps, each on its own kind of machine, and runs the commands there that
-# Silicon Apps asks for. It publishes nothing: the packages stay with the run for 30 days.
-# A tag starts it, so that a version can be built and tried before it is in main: git push origin cli-v0.2.0
+# Silicon Apps asks for. A push to staging builds a new version, and main publishes it. It publishes nothing itself.
+# A tag starts it too, to try packages before that: git push origin cli-v0.2.0
 # If only one package has to be built again, end the tag with its name: cli-v0.2.0-linux-aarch64
 on:
   push:
+    branches: [staging]
     tags: ["cli-v*"]
   workflow_dispatch:
 
@@ -16,8 +17,17 @@ concurrency:
   group: cli-${{ github.ref }}
 
 jobs:
+  # Is there a new version? Then a push to staging builds it, and main publishes exactly these files (deploy/packages.toml).
+  plan:
+    uses: teamofsilicons/silicon-infrastructure/.github/workflows/packages.yml@main
+    with:
+      step: plan
+      by_hand: ${{ github.event_name != 'push' || github.ref_type == 'tag' }}
+
   pick:
     name: Which packages
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
@@ -69,3 +79,10 @@ jobs:
           path: dist/*
           if-no-files-found: error
           retention-days: 30
+
+  keep:
+    if: github.ref == 'refs/heads/staging'
+    needs: [plan, package]
+    uses: teamofsilicons/silicon-infrastructure/.github/workflows/packages.yml@main
+    with:
+      step: record
