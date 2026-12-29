@@ -1,7 +1,11 @@
 name: Tests
 
-# Started by hand for now: on GitHub, Actions > Tests > Run workflow.
+# For every pull request into staging and every push to it. main takes only a commit that passed there.
 on:
+  pull_request:
+    branches: [staging]
+  push:
+    branches: [staging]
   workflow_dispatch:
 
 permissions:

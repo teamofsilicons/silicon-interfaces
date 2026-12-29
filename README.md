@@ -46,5 +46,5 @@ Use [local development](docs/development.md) for the isolated acceptance stack
 and [service operation](docs/operations.md) for runtime configuration and recovery.
 
 On GitHub, a pull request into `staging` and a push to it run the Rust tests ([`pod-server.yml`](.github/workflows/pod-server.yml))
-and the tests of the finished image ([`backend.yml`](.github/workflows/backend.yml)). The web and deploy tests are in
-[`ci.yml`](.github/workflows/ci.yml), which is started by hand (**Actions → Tests → Run workflow**).
+the tests of the finished image ([`backend.yml`](.github/workflows/backend.yml)), and the web and deploy tests
+([`ci.yml`](.github/workflows/ci.yml)). `main` takes only a commit of `staging` that passed all of them.
