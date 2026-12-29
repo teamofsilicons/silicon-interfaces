@@ -11,8 +11,8 @@ This part stays broken until **Silicon Cloud**, the replacement for Silicon Cell
 
 When Silicon Cloud is ready:
 
-- [ ] Move the link route, `POST /interfaces/{id}/cells-link`, and the unlink route,
-  `/internal/cells/interfaces/{id}/unlink`, both in `crates/server/src/registry.rs`, to Silicon Cloud.
+- [ ] Move the link route, `POST /v1/interfaces/{id}/cells-link`, and the unlink route,
+  `/v1/internal/cells/interfaces/{id}/unlink`, both in `crates/server/src/registry.rs`, to Silicon Cloud.
 - [ ] Update the docs that describe Cells: `docs/cell-broker-contract.md`, `docs/implementation.md`,
   `docs/operations.md`, `deploy/README.md` and `understanding.md`.
 - [ ] Test linking, sign-in and unlinking, then delete this section.

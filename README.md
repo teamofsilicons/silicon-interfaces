@@ -1,6 +1,6 @@
 # Silicon Interfaces
 
-Last updated: 2026-12-26
+Last updated: 2026-12-29
 
 Interfaces bring Silicon apps into a single experience. Creators configure and publish them in the shared developer portal; the public Interfaces site is for discovery. Accounts owns authentication and trust, Apps supplies interface documentation and licenses, and this service owns the registry, creators, publication and releases.
 
@@ -15,8 +15,8 @@ The product contract is [understanding.md](understanding.md). Implementation and
 | [`crates/client`](crates/client/README.md) | Rust library that calls the backend |
 | [`crates/cli`](crates/cli/README.md) | The `silicon-interfaces` command-line tool |
 | [`web`](web/README.md) | The public catalog |
-| [`deploy`](deploy/README.md) | Packaging, installing and backing up the production server |
-| `migrations` | Database changes, applied in order when the backend starts |
+| [`deploy`](deploy/README.md) | The pods that production runs, and the tools for a server of our own |
+| `migrations` | Database changes, applied in order by `interfaces-api migrate` |
 | `scripts` | The local stack, acceptance checks and the command-line package |
 | `vendor` | A copy of the shared publishing rules; see its `PROVENANCE.md` |
 
@@ -45,5 +45,6 @@ interface's current revision. `silicon-interfaces request` calls any route direc
 Use [local development](docs/development.md) for the isolated acceptance stack
 and [service operation](docs/operations.md) for runtime configuration and recovery.
 
-The Rust, web and deploy tests run on GitHub: [`ci.yml`](.github/workflows/ci.yml). For now they are started by hand
-(**Actions → Tests → Run workflow**); they will be switched on for the final test.
+On GitHub, a pull request into `staging` and a push to it run the Rust tests ([`pod-server.yml`](.github/workflows/pod-server.yml))
+and the tests of the finished image ([`backend.yml`](.github/workflows/backend.yml)). The web and deploy tests are in
+[`ci.yml`](.github/workflows/ci.yml), which is started by hand (**Actions → Tests → Run workflow**).

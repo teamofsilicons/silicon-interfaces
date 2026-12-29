@@ -2,17 +2,17 @@
 
 ## Delivery status
 
-The Interfaces registry, catalog and Developer experience are live. See the [production activation record](production-2026-11-04.md) for exact releases, checks and remaining limits. Existing unrelated Apps deployment/runner edits were preserved. Package publication is separate.
+The Interfaces registry, catalog, Developer experience and [command-line tool](cli-release-0.2.0.md) are live. The backend runs as [pods](../deploy/pods/README.md) and the catalog on Vercel. The [production activation record](production-2026-11-04.md) has the releases and checks of 4 November 2026.
 
 The product contract remains [understanding.md](../understanding.md). Creation and management live in Silicon Developer; the separate Interfaces website is public discovery. See [local development](development.md) and [service operation](operations.md) for configuration and recovery.
 
 ## Implemented surfaces
 
 - **Interfaces:** PostgreSQL registry, accepted co-creators/invitations, eligibility and review requests, secret lifecycle, durable retry/resume, listing drafts/publication, images, platform releases, private uploads and public search/detail/downloads. Public data excludes trust and authentication configuration.
-- **Developer:** create/manage Interfaces; methods, ordering and copy; separately requested account details; custom ordered pages and review; signup/domain/remembered-browser rules; full branding and live preview; media, releases, creators, requests, history and Cell setup through the sealed BFF.
+- **Developer:** create/manage Interfaces; methods, ordering and copy; separately requested account details; custom ordered pages and review; signup/domain/remembered-browser rules; full branding and live preview; media, releases, creators, requests and history through the sealed BFF.
 - **Accounts:** hosted multi-app consent, optional app scopes, S256 PKCE and confidential clients, app-audience credentials, refresh/revoke, organization checks, user access removal, trusted dynamic app access, verified custom contact sign-in, managed Google/Apple handoff, official Rust/browser SDK operations and separate Interface account-detail grants.
 - **Apps:** required documentation for new publishing, named Markdown understandings, four license presets with actual terms, linked/uploaded licenses, public display/downloads and client/CLI support.
-- **Cells:** a distinct broker with encrypted PKCE/upstream refresh state, exact origins/callbacks, browser binding, Cell-scoped capabilities, app tokens, rotating/idempotent renewal, revocation, trusted dynamic app selection, source JS/Rust helpers and Developer setup.
+- **Cells:** only the link and unlink routes are here. Cells is off, so an interface can't be linked to a Cell; see [TODO.md](../TODO.md) and the [broker contract](cell-broker-contract.md).
 
 Existing Apps records retain null interface metadata until authors provide it. Their publishing eligibility is grandfathered, including when authors edit optional metadata. Existing documentation, understandings and licenses were not fabricated.
 
@@ -65,23 +65,18 @@ An Accounts test invocation initially used the wrong default PostgreSQL port; re
 ## Boundaries
 
 - Google/Apple use managed credentials and hosted provider handoff. BYO provider credential storage/management for Interfaces is not implemented; those secret fields are rejected before registry persistence.
-- Cells uses public S256 PKCE. Confidential-only Interfaces use their own backend; setup rejects an unsupported connection before creating a Cell.
-- Published Cells 0.1.0 does not include the new `InterfaceAuth` helper. Source and the documented HTTP contract include it; package publication remains separate.
-- Interface Cell sign-in is disabled by default in the production Developer portal until the populated Cells control database can be upgraded with an erasure-aware backup and verified recovery path. Existing Cells features are unaffected.
 - URL checks reject localhost names and literal private-network IPs; they do not resolve arbitrary external DNS or inspect redirect destinations.
-- Real production OAuth provider sign-in and package publication have not been exercised by the local acceptance checks above. Production infrastructure, DNS/TLS and migrations were verified as recorded in the activation record.
-
-Package publication, real external-provider acceptance and the disabled production Cell integration remain separate from the local evidence above.
+- Real production OAuth provider sign-in has not been exercised by the local acceptance checks above.
 
 ## Organization publishers
 
-Create accepts `organization_id`. `GET /organizations` returns current context; `GET /people` returns invitation counts. An organization creator gets Read/Edit, with no secret returned on creation. Publish/release requires Publish; credentials, collaborators, verification requests, Cell links and organization access require Manage. `PUT /interfaces/{id}/organization-access` accepts `{revision, access}`. `visibility` is public or private; private published listings and uploads use the organization resource audience. Anonymous catalog results remain public-only. Authenticated catalog results include authorized private publications. Organization ownership survives creator departure, and operation replays recheck current grants. The generic Rust client/CLI request method exposes these routes. See the Apps organization-publishing guide for the shared policy JSON.
+Create accepts `organization_id`. `GET /v1/organizations` returns current context; `GET /v1/people` returns the people you exchanged invitations with, and how often. An organization creator gets Read/Edit, with no secret returned on creation. Publish/release requires Publish; credentials, collaborators, verification requests, Cell links and organization access require Manage. `PUT /v1/interfaces/{id}/organization-access` accepts `{revision, access}`. `visibility` is public or private; private published listings and uploads use the organization resource audience. Anonymous catalog results remain public-only. Authenticated catalog results include authorized private publications. Organization ownership survives creator departure, and operation replays recheck current grants. The generic Rust client/CLI request method exposes these routes. See `docs/organization-publishing.md` in silicon-apps for the shared policy JSON.
 
 
 ### Organization authors and interface lifecycle
 
 A work account defaults to its organization when creating an interface. Create permission is required. An explicit `organization_id: null` chooses a personal publisher.
 
-In **Creators → Organization authors**, enter an organization ID. The invitation API accepts `{"target":"org:studio"}` on `POST /interfaces/{id}/invites`. A recipient with Interfaces Manage permission can respond in **Invitations**. Accepted members use their organization's Interfaces Read, Edit and Publish grants. A host manager can remove an organization in **Creators** or with `DELETE /interfaces/{id}/organization-authors/{org}` and the current revision.
+In **Creators → Organization authors**, enter an organization ID. The invitation API accepts `{"target":"org:studio"}` on `POST /v1/interfaces/{id}/invites`. A recipient with Interfaces Manage permission can respond in **Invitations**. Accepted members use their organization's Interfaces Read, Edit and Publish grants. A host manager can remove an organization in **Creators** or with `DELETE /v1/interfaces/{id}/organization-authors/{org}` and the current revision.
 
-In **Settings**, a manager can type the interface ID and choose **Delete interface**. The API accepts `DELETE /interfaces/{id}` with the exact `interface_id` and `revision`. Deletion hides the listing and uploads, cancels pending invitations and disables Accounts sign-in. **Interfaces → Deleted interfaces → Restore interface** restores the prior publication state within 30 days. Use `GET /interfaces?mine=true&deleted=true` for the recovery revision and deadline, then `POST /interfaces/{id}/restore` with that revision. The ID stays reserved.
+In **Settings**, a manager can type the interface ID and choose **Delete interface**. The API accepts `DELETE /v1/interfaces/{id}` with the exact `interface_id` and `revision`. Deletion hides the listing and uploads, cancels pending invitations and disables Accounts sign-in. **Interfaces → Deleted interfaces → Restore interface** restores the prior publication state within 30 days. Use `GET /v1/interfaces?mine=true&deleted=true` for the recovery revision and deadline, then `POST /v1/interfaces/{id}/restore` with that revision. The ID stays reserved.

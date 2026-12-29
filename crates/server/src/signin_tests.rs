@@ -41,7 +41,7 @@ fn info() -> Value {
 }
 fn discovery() -> Value {
     json!({"issuer":ISSUER,"authorization_endpoint":format!("{ISSUER}/authorize"),
-        "token_endpoint":format!("{ISSUER}/oauth/token"),"jwks_uri":format!("{ISSUER}/.well-known/jwks.json")})
+        "token_endpoint":format!("{ISSUER}/v1/oauth/token"),"jwks_uri":format!("{ISSUER}/.well-known/jwks.json")})
 }
 pub(crate) async fn accounts(
     key: &Ed25519KeyPair,
@@ -57,7 +57,7 @@ pub(crate) async fn accounts(
             "/.well-known/jwks.json",
             get(move || async move { Json(jwks) }),
         )
-        .route("/userinfo", get(move || async move { Json(info) }));
+        .route("/v1/userinfo", get(move || async move { Json(info) }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -148,11 +148,11 @@ async fn keys_are_stored_but_access_is_asked_for_every_time() {
             Ok(Json(match uri.path() {
                 "/.well-known/openid-configuration" => discovery(),
                 "/.well-known/jwks.json" => now.jwks.clone(),
-                "/userinfo" if now.signed_out => {
+                "/v1/userinfo" if now.signed_out => {
                     return Err(Error::new(401, "signed_out", "Signed out"));
                 }
-                "/userinfo" => info(),
-                "/integrations/silicon-interfaces/publishing" => json!({"account_uuid":UUID}),
+                "/v1/userinfo" => info(),
+                "/v1/integrations/silicon-interfaces/publishing" => json!({"account_uuid":UUID}),
                 other => panic!("nobody should ask for {other}"),
             }))
         }
@@ -170,8 +170,8 @@ async fn keys_are_stored_but_access_is_asked_for_every_time() {
         asked
     };
     let every_time = [
-        "/integrations/silicon-interfaces/publishing",
-        "/userinfo",
+        "/v1/integrations/silicon-interfaces/publishing",
+        "/v1/userinfo",
     ];
     let keys = "/.well-known/jwks.json";
     let old = sign_as("first", &first, &session("silicon-interfaces"));

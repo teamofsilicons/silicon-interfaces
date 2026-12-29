@@ -1,6 +1,6 @@
 # Command-line tool (`silicon-interfaces`)
 
-Last updated: 2026-12-26
+Last updated: 2026-12-29
 
 ## What this is
 
@@ -12,7 +12,7 @@ Everything is in `src/main.rs`.
 
 1. `plan()` turns a command into one request: method, path, body, and whether it needs a sign-in.
 2. `execute()` adds the token, fills in the interface's current revision if the command needs one, and sends it with an `Idempotency-Key`. If the outcome is unknown, it prints the key to retry with.
-3. `login`, `logout` and `upload` have their own code in `main()`; `config` has its own function.
+3. `accounts`, `login`, `logout` and `upload` have their own code in `main()`; `config` has its own function.
 4. `token()` renews an expired sign-in. A lock file makes sure only one process does this at a time.
 
 Signing in exchanges a short-lived token from `silicon-accounts` for an Interfaces session. `logout` cancels that session at Accounts, then deletes it.

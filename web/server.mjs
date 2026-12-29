@@ -24,7 +24,7 @@ const localAddresses = new BlockList();
 for (const [subnet,prefix] of [['0.0.0.0',8],['10.0.0.0',8],['127.0.0.0',8],['169.254.0.0',16],['172.16.0.0',12],['192.168.0.0',16],['255.255.255.255',32]]) localAddresses.addSubnet(subnet,prefix,'ipv4');
 for (const [subnet,prefix] of [['::',128],['::1',128],['fc00::',7],['fe80::',10],['::ffff:0:0',96]]) localAddresses.addSubnet(subnet,prefix,'ipv6');
 
-// Caddy overwrites X-Forwarded-For with the single client IP. Never accept it
+// The proxy in front overwrites X-Forwarded-For with the single client IP. Never accept it
 // from non-loopback peers, or accept a chain of addresses from a client.
 export function canonicalIp(value) {
   if (typeof value !== 'string') return null;
@@ -191,14 +191,14 @@ export async function handle(req,res, limiter=rateLimit, peer=req.socket.remoteA
     try {
       const params = new URLSearchParams({limit:String(limit),offset:String(offset)});
       if (query) params.set('q',query);
-      const result = await requestApi(backend,`/interfaces?${params}`,visitor);
+      const result = await requestApi(backend,`/v1/interfaces?${params}`,visitor);
       if (result.status !== 200 || !Array.isArray(result.body?.interfaces)) throw new Error('Invalid catalog response');
       html = renderCatalog(result.body.interfaces,query,false,{limit,offset,has_more:result.body?.pagination?.has_more === true});
     } catch {status=503;html=renderCatalog([],query,true,{limit,offset,has_more:false});}
   } else if (/^\/interfaces\/[a-z0-9_-]{3,60}\/?$/.test(url.pathname)) {
     const id = url.pathname.split('/')[2];
     try {
-      const result = await requestApi(backend,`/interfaces/${encodeURIComponent(id)}`,visitor);
+      const result = await requestApi(backend,`/v1/interfaces/${encodeURIComponent(id)}`,visitor);
       if (result.status === 404) {status=404;html=messagePage('Interface not found','This interface is not available in the public catalog.');}
       else if (!result.body?.interface || result.body.interface.interface_id !== id || result.body.interface.published !== true) throw new Error('Invalid interface response');
       else html=renderDetail(result.body.interface);

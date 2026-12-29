@@ -65,7 +65,7 @@ async fn organization_access(
     let response = app
         .http
         .post(format!(
-            "{}/integrations/{}/orgs/{org}/publishing-policy/validate",
+            "{}/v1/integrations/{}/orgs/{org}/publishing-policy/validate",
             base.trim_end_matches('/'),
             a.app_audience
         ))
@@ -104,39 +104,39 @@ async fn organization_access(
 }
 pub fn routes() -> Router<App> {
     Router::new()
-        .route("/me", get(me))
-        .route("/organizations", get(organizations))
-        .route("/interfaces", get(list).post(create))
-        .route("/interfaces/availability/{id}", get(available))
+        .route("/v1/me", get(me))
+        .route("/v1/organizations", get(organizations))
+        .route("/v1/interfaces", get(list).post(create))
+        .route("/v1/interfaces/availability/{id}", get(available))
         .route(
-            "/interfaces/{id}",
+            "/v1/interfaces/{id}",
             get(show).patch(update).delete(delete_interface),
         )
-        .route("/interfaces/{id}/restore", post(restore_interface))
+        .route("/v1/interfaces/{id}/restore", post(restore_interface))
         .route(
-            "/interfaces/{id}/organization-authors/{org}",
+            "/v1/interfaces/{id}/organization-authors/{org}",
             axum::routing::delete(remove_organization),
         )
         .route(
-            "/interfaces/{id}/organization-access",
+            "/v1/interfaces/{id}/organization-access",
             axum::routing::put(organization_access),
         )
-        .route("/interfaces/{id}/readiness", get(readiness))
-        .route("/interfaces/{id}/publish", post(publish))
-        .route("/interfaces/{id}/unpublish", post(unpublish))
-        .route("/interfaces/{id}/rotate-secret", post(rotate))
-        .route("/interfaces/{id}/history", get(history))
+        .route("/v1/interfaces/{id}/readiness", get(readiness))
+        .route("/v1/interfaces/{id}/publish", post(publish))
+        .route("/v1/interfaces/{id}/unpublish", post(unpublish))
+        .route("/v1/interfaces/{id}/rotate-secret", post(rotate))
+        .route("/v1/interfaces/{id}/history", get(history))
         .route(
-            "/interfaces/{id}/requests",
+            "/v1/interfaces/{id}/requests",
             get(requests).post(request_status),
         )
-        .route("/interfaces/{id}/releases", post(release))
-        .route("/interfaces/{id}/cells-link", post(cells_link))
+        .route("/v1/interfaces/{id}/releases", post(release))
+        .route("/v1/interfaces/{id}/cells-link", post(cells_link))
         .route(
-            "/internal/cells/interfaces/{id}/unlink",
+            "/v1/internal/cells/interfaces/{id}/unlink",
             post(cells_unlink),
         )
-        .route("/interfaces/{id}/resume", post(resume))
+        .route("/v1/interfaces/{id}/resume", post(resume))
 }
 async fn organizations(
     State(app): State<App>,

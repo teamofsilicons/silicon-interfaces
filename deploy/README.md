@@ -1,12 +1,13 @@
-# Production release preparation
+# A server of our own
 
-Last updated: 2026-12-26
+Last updated: 2026-12-29
 
 ## What this is
 
 The tools that put the backend on its own AWS server, and back it up. A person runs
-them; nothing here runs by itself except the daily backup. The pages are not here:
-they run on Vercel, see [the catalog guide](../web/README.md).
+them; nothing here runs by itself except the daily backup. Production does not use
+them: it runs the backend as pods, see [`pods`](pods/README.md) and [`pod.yaml`](pod.yaml),
+and the pages on Vercel, see [the catalog guide](../web/README.md).
 
 | File | What it does |
 | --- | --- |
@@ -15,6 +16,7 @@ they run on Vercel, see [the catalog guide](../web/README.md).
 | `install.py` | Runs on the server: checks the release, backs up, installs, starts and checks the services |
 | `backup.py` | Saves the database, then the uploaded files in the old folder, then a list of checksums |
 | `dns.py` | Shows, and with `--apply` adds, the backend's DNS record. It changes no other record |
+| `pod.yaml`, `pods` | What production runs, and its tests |
 
 **How it runs:** Caddy receives HTTPS and passes requests to the backend on port 8670,
 which listens only on the server itself.
@@ -26,8 +28,8 @@ of `stack.json`.
 
 **Where data is kept:** the database on the server's disk, uploaded files in the
 bucket named with `--uploads-bucket`, and backups in the stack's bucket. The old folder
-`/var/lib/silicon-interfaces/uploads` stays as it is; nothing writes to it any more. Secrets are in AWS Secrets Manager; the server's copy
-is in `/etc/silicon-interfaces`, readable only by root.
+`/var/lib/silicon-interfaces/uploads` stays as it is; nothing writes to it. Secrets are in
+AWS Secrets Manager; the server's copy is in `/etc/silicon-interfaces`, readable only by root.
 
 **Things that surprise people:**
 
@@ -42,9 +44,8 @@ The rest of this file is the full procedure.
 
 This directory prepares a **dedicated** ARM64 Amazon Linux 2023 host for the
 registry's backend. The pages are on Vercel; see
-[the catalog guide](../web/README.md). This is not evidence that a release has been
-installed. Accounts, Apps, Cells and Developer releases must be coordinated;
-the Cells migration-capable updater is a separate release gate.
+[the catalog guide](../web/README.md). Accounts, Apps and Developer releases must be
+coordinated.
 
 ## Before provisioning
 
@@ -61,7 +62,7 @@ the Cells migration-capable updater is a separate release gate.
    durable 32-plus-character random value), and `ACCOUNTS_INTERNAL_TOKEN`. The
    last value is the **Interfaces-scoped** bridge token configured as
    `ACCOUNTS_INTERFACES_INTERNAL_TOKEN` on Accounts, never the broader Apps sync
-   token. To enable the Cell broker, also set a separate, randomly generated
+   token. Cells is off, see [TODO.md](../TODO.md). To enable the Cell broker, also set a separate, randomly generated
    `INTERFACES_CELLS_LINK_TOKEN` (32–512 URL-safe characters) to the same value
    as the protected `CELLS_INTERFACES_LINK_TOKEN` in the Cells runtime secret.
    This dedicated credential must differ from the Accounts bridge token and the
@@ -71,17 +72,14 @@ the Cells migration-capable updater is a separate release gate.
    `--allow-cells-link-token-change` is for a planned, coordinated rotation on
    both services. Optionally set `INTERFACES_UPLOAD_QUOTA_BYTES`; the default is 10 GiB.
    Set `INTERFACES_SITE_TOKEN` (32–512 URL-safe characters, different from every
-   other value) to the same value as in the Vercel project of the pages, so the
-   backend counts their visitors separately.
-   `INTERFACES_DEVELOPER_PROXY_IP` defaults to `3.138.98.112`, the currently
-   verified Accounts/Developer Elastic IP; verify or override it before release
-   and whenever Developer's egress IP changes.
+   other value) to the same value as in the Vercel projects of the pages and of
+   Developer, so the backend counts their visitors separately.
    Generate and transfer values privately, never in command arguments, logs or
    checked-in files. Preserve the seal key and its secret version independently
    of registry backups; replacing it prevents recovery of encrypted receipts.
 3. The installer requires a quota of at least 512 MiB. The initial 100 GiB retained volume leaves space for
-   PostgreSQL, upload data, a full temporary backup, operating system and
-   headroom. Monitor both quota and actual free disk. This stack runs **one**
+   PostgreSQL, the old upload folder, a full temporary backup, operating system and
+   headroom. Uploads are in the bucket and take no disk. Monitor the free disk. This stack runs **one**
    replica.
 4. Test changes, freeze the exact Interfaces source revision, and compile the
    ARM64 API with `--locked` and the migration files. The Accounts client comes
@@ -108,7 +106,9 @@ the exact uploaded object and SHA-256 before copying it to the host. Reusing a
 release ID with different files is prohibited.
 
 `deploy/dns.py --public-ip STACK_ELASTIC_IP --client-ip ALLOWLISTED_PUBLIC_IP`
-reads and snapshots the live Namecheap zone without changes. Review the A-record
+reads and snapshots the live Namecheap zone without changes. It stops when
+`backend.interfaces` already points somewhere else, as it does while production runs as
+pods. Review the A-record
 addition (`backend.interfaces`) and preserve every unrelated record and the mail
 mode. The helper does not touch `interfaces`: point it at Vercel with the record
 that the Vercel project shows. Add `--apply` only after the host/IP and zone snapshot are
@@ -151,27 +151,27 @@ gap between a launcher's check and the installer's lock acquisition. Without
 
 ## Backups and recovery
 
-The backup takes a PostgreSQL custom dump first, then copies immutable committed
-uploads into a tar file. The API does not delete or change committed files;
-cleanup removes only uncommitted orphans under the same upload lock. A SHA-256
+The backup takes a PostgreSQL custom dump first, then copies the files of the old
+upload folder into a tar file. Files in the uploads bucket are not in it. The API
+does not delete or change committed files. A SHA-256
 manifest is uploaded last; a prefix without it is incomplete. Backups run daily
 and use private local staging. Current objects expire after 30 days, noncurrent
 versions after one additional day, and incomplete multipart uploads after one
 day; S3 lifecycle deletion is asynchronous. Restore drills must download the
 manifest, dump and tar and compare every byte count/hash before use. Restore the
 same durable seal key separately. Stop writers, restore to a new PostgreSQL
-database and data directory, validate schema and referenced files, then perform
+database and old upload folder, validate schema and referenced files, then perform
 an explicit controlled cutover. Never use an incomplete backup.
 
 Retaining a terminated instance's EBS root volume does **not** automatically
 attach it to a replacement instance. A stack replacement may also move its IP.
 Fence admission and deliberately reattach or restore the old registry and upload
-data before starting the replacement; do not pass `--initialize-empty` in a
+folder before starting the replacement; do not pass `--initialize-empty` in a
 recovery. Retain the previous volume until the restored system is verified.
 
 The installer runs the new API's `migrate` before it starts. If an upgrade fails after a
 migration, do not automatically start older code or restore only one of the DB,
-upload directory and seal key. Inspect the current release, schema, services
+old upload folder and seal key. Inspect the current release, schema, services
 and last complete backup; choose a reviewed forward fix or coordinated restore.
 The installer deliberately leaves a failed switch for inspection, and refuses
 to overwrite an already-staged release. An initial failure after database

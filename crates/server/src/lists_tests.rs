@@ -193,7 +193,7 @@ async fn people_are_the_same_as_before_with_one_query() {
     let people: Vec<Account> = (0..12)
         .map(|n| Account {
             pfp_url: Some(format!(
-                "https://accounts.teamofsilicons.com/files/{n}.png"
+                "https://accounts.teamofsilicons.com/v1/files/{n}.png"
             )),
             ..person(&format!("person-{n}"))
         })

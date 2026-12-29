@@ -9,7 +9,6 @@ does not change DNS, create cloud resources, print secrets, or roll back a schem
 import argparse
 import fcntl
 import hashlib
-import ipaddress
 import json
 import os
 from pathlib import Path
@@ -281,13 +280,6 @@ def main():
                 or not isinstance(token, str) or not isinstance(seal, str) or len(token) < 32 or len(seal) < 32 or token == seal):
             raise ValueError("Invalid database, scoped bridge token or seal key")
         quota = int(secret.get("INTERFACES_UPLOAD_QUOTA_BYTES", str(10 * 1024**3)))
-        try:
-            developer_address = ipaddress.ip_address(secret.get("INTERFACES_DEVELOPER_PROXY_IP", "3.138.98.112"))
-        except ValueError:
-            raise ValueError("Invalid Developer proxy address") from None
-        if not developer_address.is_global:
-            raise ValueError("Developer proxy address must be public")
-        developer_ip = str(developer_address)
         if quota < 512 * 1024**2:
             raise ValueError("Upload quota must be at least 512 MiB")
         # Where uploads were before they moved to the bucket. Nothing writes here any more.
@@ -352,7 +344,6 @@ def main():
             "TRUSTED_PROXY_NETWORKS": "127.0.0.1/32,::1/128",
             "INTERFACES_UPLOAD_QUOTA_BYTES": str(quota),
             "INTERFACES_UPLOAD_CONCURRENCY": "4", "INTERFACES_UPLOAD_TIMEOUT_SECONDS": "900",
-            "INTERFACES_DEVELOPER_PROXY_IP": developer_ip,
         }
         values.update(cells_link)
         values.update(site)

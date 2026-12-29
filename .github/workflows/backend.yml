@@ -1,5 +1,6 @@
-# Builds the image that the pods run and tests exactly this image with deploy/pods/test.sh: for every pull request, and for
-# every merge to main. A merge goes live only while the variable SILICON_DEPLOYS is `on`. Until then it is built and tested, no more.
+# Builds the image that the pods run and tests exactly this image with deploy/pods/test.sh: for every pull request into staging,
+# and for every push to staging, which also stores the image. A merge of staging into main puts that image live, but only while the
+# variable SILICON_DEPLOYS is `on`.
 # How it works and what to do when it is stuck: DEPLOYS.md in teamofsilicons/silicon-infrastructure.
 # The tests of the server's own code are in pod-server.yml.
 name: Backend
