@@ -50,6 +50,7 @@ pub(super) fn validate(value: &Value) -> Result<(), String> {
             "allow_signup",
             "remember_browser",
             "allowed_email_domains",
+            "min_age",
         ],
         "signin_config",
     )?;
@@ -62,6 +63,10 @@ pub(super) fn validate(value: &Value) -> Result<(), String> {
             "method_order" => strings(value, 4, 10, Some(METHODS)),
             "required_fields" | "optional_fields" => strings(value, 4, 10, Some(DETAILS)),
             "allowed_email_domains" => strings(value, 100, 253, None),
+            // Accounts also checks that the birth date is asked for.
+            "min_age" => {
+                value.is_null() || value.as_u64().is_some_and(|age| (1..=21).contains(&age))
+            }
             "copy" => {
                 let copy = object(
                     value,
@@ -215,5 +220,21 @@ mod tests {
     #[test]
     fn safe_custom_flow_and_copy_are_supported() {
         assert!(validate(&json!({"public_client":true,"methods":{"email":true},"method_order":["email"],"required_fields":["email"],"optional_fields":["timezone"],"allow_signup":false,"remember_browser":true,"allowed_email_domains":["example.test"],"copy":{"title":"Sign in","terms_url":null},"flow":{"steps":[{"id":"contact","fields":["email"],"title":"Your email","subtitle":null,"continue_label":"Next","layout":"card"},{"id":"location","fields":["timezone"]}],"review":true}})).is_ok());
+    }
+    #[test]
+    fn a_minimum_age_is_a_whole_number_of_years_or_nothing() {
+        for value in [json!(1), json!(18), json!(21), json!(null)] {
+            assert!(validate(&json!({"required_fields":["dob"],"min_age":value})).is_ok());
+        }
+        for value in [
+            json!(0),
+            json!(22),
+            json!(-18),
+            json!(17.5),
+            json!("18"),
+            json!(true),
+        ] {
+            assert!(validate(&json!({"required_fields":["dob"],"min_age":value})).is_err());
+        }
     }
 }
